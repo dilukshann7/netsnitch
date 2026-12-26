@@ -16,8 +16,10 @@ use netsnitch_protocol::{
 use crate::alerts::Seen;
 use crate::changes::{Change, Job};
 use crate::data::{Data, Link};
+use crate::hidden::{self, Opens};
 use crate::icons::{self, AppIcons, Icon};
 use crate::pages::dialogs::{Dialog, Step};
+use crate::prefs::{Kind, Prefs};
 use crate::theme::{self, Face, Weight};
 use crate::time::{self, Clock};
 use crate::timeframe::{Calendar, Timeframe};
@@ -60,6 +62,15 @@ impl Page {
             .iter()
             .find(|(_, n, _)| n.eq_ignore_ascii_case(name))
             .map(|(page, ..)| *page)
+    }
+
+    pub fn name(self) -> &'static str {
+        PAGES[self as usize].1
+    }
+
+    /// The other way round from `page as usize`.
+    pub fn at(index: usize) -> Option<Self> {
+        PAGES.get(index).map(|(page, ..)| *page)
     }
 }
 
@@ -142,6 +153,9 @@ pub struct App {
     confirm_removal: bool,
     pub dialog: Option<Dialog>,
     seen: Seen,
+    pub prefs: Prefs,
+    /// What the tray, or a second start of this program, wants shown.
+    pub opened: Option<Receiver<Opens>>,
     toasts: Toasts,
     /// Changes that are on their way.
     jobs: Vec<Job>,
@@ -157,7 +171,11 @@ impl App {
         theme::install_style(ctx);
         let wake = ctx.clone();
         let (report, finished) = mpsc::channel();
-        let seen = if demo { Seen::default() } else { Seen::load() };
+        let (seen, prefs) = if demo {
+            (Seen::default(), Prefs::in_memory())
+        } else {
+            (Seen::load("new-apps-seen"), Prefs::load())
+        };
         Self {
             page: Page::Overview,
             overview: Default::default(),
@@ -183,6 +201,8 @@ impl App {
             confirm_removal: false,
             dialog: None,
             seen,
+            prefs,
+            opened: None,
             toasts: Toasts::default(),
             jobs: Vec::new(),
             finished,
@@ -394,6 +414,10 @@ impl App {
             return;
         }
         self.seen.save();
+        if !self.demo && self.prefs.wants(Kind::Allowance) && hidden::is_tray_running() {
+            // The same words twice at the same moment are no help.
+            return;
+        }
         for (state, percent) in news {
             let holder = explain::holder(&self.data, state.network);
             let text = if percent == 100 {
@@ -649,7 +673,42 @@ impl App {
         });
     }
 
+    /// Shows what the tray or the command line asks for.
+    pub fn open(&mut self, opens: Opens) {
+        if let Some(page) = opens.page {
+            self.page = page;
+        }
+        if let Some(app) = opens.app {
+            self.open_app(app);
+        }
+    }
+
+    /// Switches the tray icon on or off, now and for the next time.
+    fn set_tray(&mut self, on: bool) {
+        self.prefs.tray = on;
+        self.save_prefs();
+        if self.demo {
+            return;
+        }
+        if on {
+            hidden::start_tray();
+        } else {
+            hidden::stop_tray();
+            hidden::start_at_sign_in(false);
+        }
+    }
+
+    fn save_prefs(&mut self) {
+        if let Err(error) = self.prefs.save() {
+            self.toast(format!("The setting could not be saved: {error}"), false);
+        }
+    }
+
     fn receive(&mut self) {
+        let opened = self.opened.iter().flat_map(Receiver::try_iter).last();
+        if let Some(opens) = opened {
+            self.open(opens);
+        }
         while let Ok(done) = self.finished.try_recv() {
             match done {
                 Finished::Setup(setup, result) => {
@@ -659,6 +718,12 @@ impl App {
                         Ok(()) => {
                             self.settings_open = false;
                             self.data.reconnect();
+                            match setup {
+                                Setup::Install if self.prefs.tray => hidden::start_tray(),
+                                Setup::Install => {}
+                                // It would only say that nothing is recorded.
+                                Setup::Uninstall => hidden::stop_tray(),
+                            }
                         }
                         Err(error) if setup == Setup::Uninstall => {
                             self.toast(pages::onboarding::explain(setup, &error), false);

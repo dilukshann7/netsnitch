@@ -33,7 +33,8 @@ With [Rust](https://rustup.rs) and the Visual Studio C++ build tools:
 
 This fills `dist`. The installer is included if
 [Inno Setup 6](https://jrsoftware.org/isinfo.php) is there.
-`netsnitch.exe --demo` shows the window with made-up data.
+`netsnitch.exe --demo` shows the window with made-up data, and
+`netsnitch.exe --tray --demo` the icon next to the clock.
 
 ## How it works
 
@@ -52,6 +53,21 @@ This fills `dist`. The installer is included if
   by pacing the acknowledgements that come back, because Windows sends uploads
   in blocks that WinDivert does not see.
 - **Blocking** uses the Windows Filtering Platform. No driver is involved.
+
+## Next to the clock
+
+An icon there keeps an eye on things while the window is closed. Point at it for
+the current speed and today's usage, or click it to open NetSnitch. It is a small
+process of its own that starts when you sign in, and it sends a notification when
+
+- an app goes online for the first time,
+- a data allowance is nearly or completely used up,
+- a VPN or proxy disconnects,
+- recording, blocking or limiting stops working.
+
+While something fills the whole screen, they wait. The icon's menu pauses them
+for an hour. The gear in the window switches each kind, or
+the whole icon, off. In the zip without a setup the icon starts out switched off.
 
 ## Analytics
 

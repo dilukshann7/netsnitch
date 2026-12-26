@@ -6,6 +6,7 @@ use netsnitch_protocol::LimiterState;
 use super::{App, Page};
 use crate::alerts::Mark;
 use crate::icons::{self, Icon};
+use crate::prefs::{Kind, Prefs};
 use crate::theme;
 use crate::widgets::{self, Look};
 use crate::win::Setup;
@@ -155,6 +156,7 @@ impl App {
         let zone = self.clock.now();
         let mut open = self.settings_open;
         let mut remove = false;
+        let mut prefs = self.prefs.clone();
         Popup::from_response(&response)
             .open_bool(&mut open)
             .close_behavior(PopupCloseBehavior::CloseOnClickOutside)
@@ -164,6 +166,8 @@ impl App {
             .frame(widgets::popup_frame(16))
             .show(|ui| {
                 let width = 288.0;
+                notifications(ui, width, &mut prefs);
+                ui.add_space(8.0);
                 let (head, _) = ui.allocate_exact_size(vec2(width, 26.0), Sense::hover());
                 theme::text(ui.painter(), head.left_top(), Align2::LEFT_TOP, "Recording service", theme::TITLE);
                 if let Some(status) = &self.data.status {
@@ -222,8 +226,55 @@ impl App {
                 }
             });
         self.settings_open = open;
+        if prefs.tray != self.prefs.tray {
+            self.set_tray(prefs.tray);
+        } else if prefs != self.prefs {
+            self.prefs = prefs;
+            self.save_prefs();
+        }
         if remove {
             self.start_setup(ui.ctx(), Setup::Uninstall);
+        }
+    }
+}
+
+/// The tray icon and what it tells about.
+fn notifications(ui: &mut Ui, width: f32, prefs: &mut Prefs) {
+    let row = |ui: &mut Ui, label: &str, on: bool, enabled: bool| {
+        let (row, _) = ui.allocate_exact_size(vec2(width, 28.0), Sense::hover());
+        let at = pos2(row.left(), row.center().y - 11.0);
+        let switch = widgets::switch(ui, at, label, on, enabled);
+        let color = if enabled { theme::INK } else { theme::SOFT };
+        let at = pos2(row.left() + 50.0, row.center().y);
+        let face = theme::BODY.color(color);
+        theme::text(ui.painter(), at, Align2::LEFT_CENTER, label, face);
+        switch.clicked()
+    };
+    let title = |ui: &mut Ui, text: &str| {
+        let (head, _) = ui.allocate_exact_size(vec2(width, 26.0), Sense::hover());
+        theme::text(
+            ui.painter(),
+            head.left_top(),
+            Align2::LEFT_TOP,
+            text,
+            theme::TITLE,
+        );
+    };
+    title(ui, "Next to the clock");
+    if row(ui, "Show the NetSnitch icon", prefs.tray, true) {
+        prefs.tray = !prefs.tray;
+    }
+    let text = "It starts when you sign in, and is what sends the notifications below.";
+    let text = theme::paragraph(ui.painter(), text, theme::SMALL, width - 50.0, 3);
+    let (place, _) = ui.allocate_exact_size(vec2(width, text.size().y), Sense::hover());
+    ui.painter()
+        .galley(place.min + vec2(50.0, 0.0), text, theme::SOFT);
+    ui.add_space(8.0);
+    title(ui, "Notifications");
+    for kind in Kind::ALL {
+        let on = prefs.wants(kind);
+        if row(ui, kind.label(), on && prefs.tray, prefs.tray) {
+            prefs.set(kind, !on);
         }
     }
 }

@@ -25,6 +25,7 @@ const PRINTER: AppId = 13;
 
 mod carriers;
 mod groups;
+mod settings;
 mod times;
 
 type Saved = Arc<Mutex<Vec<Request>>>;

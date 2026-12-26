@@ -53,6 +53,9 @@ Name: "{autoprograms}\NetSnitch"; Filename: "{app}\netsnitch.exe"
 Name: "{autodesktop}\NetSnitch"; Filename: "{app}\netsnitch.exe"; Tasks: desktopicon
 
 [Run]
+; The icon next to the clock. It also puts itself where Windows starts it at
+; sign-in, unless it was switched off in the settings.
+Filename: "{app}\netsnitch.exe"; Parameters: "--tray"; Flags: nowait runasoriginaluser
 ; Without administrator rights, like any other start of it.
 Filename: "{app}\netsnitch.exe"; Description: "Open NetSnitch"; Flags: nowait postinstall skipifsilent runasoriginaluser
 
@@ -64,6 +67,22 @@ Type: files; Name: "{app}\WinDivert-LICENSE.txt"
 Type: dirifempty; Name: "{app}"
 
 [Code]
+{ It uses netsnitch.exe, which could not be replaced or removed otherwise. }
+procedure CloseTray;
+var
+  Window: HWND;
+  Tries: Integer;
+begin
+  for Tries := 1 to 25 do
+  begin
+    Window := FindWindowByClassName('NetSnitch.Tray');
+    if Window = 0 then
+      Exit;
+    PostMessage(Window, 16 { WM_CLOSE }, 0, 0);
+    Sleep(200);
+  end;
+end;
+
 { The service first: if it fails, nothing else has been changed yet. }
 function PrepareToInstall(var NeedsRestart: Boolean): String;
 var
@@ -81,7 +100,9 @@ begin
       SW_HIDE, ewWaitUntilTerminated, Code) then
     Result := 'The recording service could not be started: ' + SysErrorMessage(Code)
   else if Code <> 0 then
-    Result := 'The recording service could not be installed.';
+    Result := 'The recording service could not be installed.'
+  else
+    CloseTray;
 end;
 
 procedure CurUninstallStepChanged(Step: TUninstallStep);
@@ -91,6 +112,8 @@ var
 begin
   if Step <> usUninstall then
     Exit;
+  CloseTray;
+  RegDeleteValue(HKEY_CURRENT_USER, 'Software\Microsoft\Windows\CurrentVersion\Run', 'NetSnitch');
   Arguments := 'uninstall';
   { Without anyone to ask, what was recorded stays. }
   if UninstallSilent then
