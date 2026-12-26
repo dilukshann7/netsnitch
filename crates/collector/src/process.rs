@@ -379,7 +379,6 @@ pub fn is_known_carrier(path: &str) -> bool {
         "ss-local",
         "sslocal",
         "shadowsocks",
-        "tun2socks",
         "openvpn",
         "wireguard",
         "tailscaled",
@@ -402,7 +401,8 @@ pub fn is_known_carrier(path: &str) -> bool {
         "vpnclient_x64",
     ];
     let name = path.rsplit('\\').next().unwrap_or(path).to_lowercase();
-    NAMES.contains(&name.strip_suffix(".exe").unwrap_or(&name))
+    // Comes under many names: badvpn-tun2socks, go-tun2socks, tun2socks-windows-amd64.
+    name.contains("tun2socks") || NAMES.contains(&name.strip_suffix(".exe").unwrap_or(&name))
 }
 
 #[cfg(test)]
@@ -432,6 +432,9 @@ mod tests {
     #[test]
     fn finds_carriers() {
         assert!(is_known_carrier(r"C:\tools\v2ray.exe"));
+        assert!(is_known_carrier(r"C:\tools\tun2socks.exe"));
+        assert!(is_known_carrier(r"C:\tools\badvpn-tun2socks.exe"));
+        assert!(!is_known_carrier(r"C:\tun2socks\setup.exe"));
         assert!(!is_known_carrier(
             r"C:\Program Files\Tor Browser\firefox.exe"
         ));

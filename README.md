@@ -99,13 +99,15 @@ is a short moment before that without them.
 ## VPNs and proxies
 
 With a VPN or a local proxy such as v2ray running, the same bytes pass through
-two programs. NetSnitch records both hops but counts them once: the total is
-what left through the real network adapter, apps keep the bytes they used, and
-the VPN or proxy is left with only its own overhead.
+two programs, or three when a VPN hands its traffic to a local proxy. NetSnitch
+records every hop but counts the bytes once: the total is what left through the
+real network adapter, apps keep the bytes they used, and the VPN or proxy is
+left with only its own overhead.
 
 A proxy is recognised by its program name or because Windows' proxy setting
-points at it. An unrecognised one shows up as an app that uses a lot of data;
-the total is still right.
+points at it. An unrecognised one shows up as an app that uses a lot of data,
+and Analytics counts what it carries twice. The total on the Overview page and
+data allowances are still right.
 
 ## Your data
 
