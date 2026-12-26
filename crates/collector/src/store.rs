@@ -7,7 +7,7 @@ use std::path::Path;
 use netsnitch_protocol::*;
 use rusqlite::{Connection, OptionalExtension, Result, Row, params};
 
-const SCHEMA_VERSION: i64 = 4;
+const SCHEMA_VERSION: i64 = 5;
 /// The database as it was before it was converted from an older version.
 pub const BACKUP: &str = "netsnitch-before-update.db";
 const SCHEMA: &str = "
@@ -61,6 +61,8 @@ CREATE TABLE allowances (
     already_used INTEGER NOT NULL, already_used_from INTEGER NOT NULL);
 INSERT INTO meta VALUES ('vpn_only', 0);
 ";
+/// `carrier` is what the service found out, and this is what the person says.
+const CARRIER_CHOICE: &str = "ALTER TABLE apps ADD COLUMN carrier_choice INTEGER;";
 /// Version 3 had no groups and no schedules.
 const RULES_FROM_VERSION_3: &str =
     "INSERT INTO rules SELECT app, 0, network, 0, 0, 0, down, up, access FROM old_rules";
@@ -145,6 +147,7 @@ impl Store {
             tx.execute_batch(DETAIL_TABLE)?;
             tx.execute_batch(LIMIT_TABLES)?;
             tx.execute_batch(RULE_TABLES)?;
+            tx.execute_batch(CARRIER_CHOICE)?;
             tx.execute("INSERT INTO meta VALUES ('recording_since', ?1)", [now])?;
             tx.pragma_update(None, "user_version", SCHEMA_VERSION)?;
             tx.commit()?;
@@ -157,13 +160,16 @@ impl Store {
             if version <= 2 {
                 tx.execute_batch(LIMIT_TABLES)?;
             }
-            tx.execute_batch("ALTER TABLE rules RENAME TO old_rules")?;
-            tx.execute_batch(RULE_TABLES)?;
-            tx.execute_batch(match version {
-                3 => RULES_FROM_VERSION_3,
-                _ => RULES_FROM_VERSION_2,
-            })?;
-            tx.execute_batch("DROP TABLE old_rules")?;
+            if version <= 3 {
+                tx.execute_batch("ALTER TABLE rules RENAME TO old_rules")?;
+                tx.execute_batch(RULE_TABLES)?;
+                tx.execute_batch(match version {
+                    3 => RULES_FROM_VERSION_3,
+                    _ => RULES_FROM_VERSION_2,
+                })?;
+                tx.execute_batch("DROP TABLE old_rules")?;
+            }
+            tx.execute_batch(CARRIER_CHOICE)?;
             tx.pragma_update(None, "user_version", SCHEMA_VERSION)?;
             tx.commit()?;
         } else if version != SCHEMA_VERSION {
@@ -193,9 +199,11 @@ impl Store {
     }
 
     pub fn apps(&self) -> Result<Vec<(String, AppInfo)>> {
-        let mut query = self
-            .db
-            .prepare("SELECT key, id, path, name, service, first_seen, carrier FROM apps")?;
+        let mut query = self.db.prepare(
+            "SELECT key, id, path, name, service, first_seen,
+                    COALESCE(carrier_choice, carrier), carrier_choice
+             FROM apps",
+        )?;
         let rows = query.query_map([], |row| {
             let (path, service): (String, Option<String>) = (row.get(2)?, row.get(4)?);
             Ok((
@@ -208,6 +216,7 @@ impl Store {
                     service,
                     first_seen: row.get(5)?,
                     carrier: row.get(6)?,
+                    carrier_choice: row.get(7)?,
                 },
             ))
         })?;
@@ -215,22 +224,24 @@ impl Store {
     }
 
     /// Inserts the app, or updates the one with the same key, and returns it.
+    /// Once it was found to be a carrier, it stays one.
     pub fn save_app(
         &self,
         key: &str,
         path: &str,
         name: &str,
         service: Option<&str>,
-        carrier: bool,
+        found_carrier: bool,
         now: UnixTime,
     ) -> Result<AppInfo> {
-        let (id, first_seen) = self.db.query_row(
+        let (id, first_seen, carrier, carrier_choice) = self.db.query_row(
             "INSERT INTO apps (key, path, name, service, first_seen, carrier)
              VALUES (?1, ?2, ?3, ?4, ?5, ?6)
-             ON CONFLICT (key) DO UPDATE SET path = ?2, name = ?3, carrier = ?6
-             RETURNING id, first_seen",
-            params![key, path, name, service, now, carrier],
-            |row| Ok((row.get(0)?, row.get(1)?)),
+             ON CONFLICT (key) DO UPDATE
+                 SET path = ?2, name = ?3, carrier = MAX(carrier, ?6)
+             RETURNING id, first_seen, COALESCE(carrier_choice, carrier), carrier_choice",
+            params![key, path, name, service, now, found_carrier],
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
         )?;
         Ok(AppInfo {
             id,
@@ -239,8 +250,25 @@ impl Store {
             service: service.map(Into::into),
             first_seen,
             carrier,
+            carrier_choice,
             can_block: can_block(path, service),
         })
+    }
+
+    /// Saves what the person says about an app, next to what was found out.
+    /// Returns whether it counts as a carrier now.
+    pub fn save_carrier_choice(
+        &self,
+        app: AppId,
+        choice: Option<bool>,
+        found_carrier: bool,
+    ) -> Result<bool> {
+        self.db.query_row(
+            "UPDATE apps SET carrier_choice = ?2, carrier = MAX(carrier, ?3) WHERE id = ?1
+             RETURNING COALESCE(carrier_choice, carrier)",
+            params![app, choice, found_carrier],
+            |row| row.get(0),
+        )
     }
 
     pub fn networks(&self) -> Result<Vec<(String, NetworkInfo)>> {
@@ -1132,6 +1160,9 @@ mod tests {
             (first.id, 5, r"C:\v2\a.exe"),
             (again.id, again.first_seen, &*again.path)
         );
+        // Going without a proxy for a while does not make it something else.
+        let later = store.save_app("k", r"C:\v2\a.exe", "A", None, false, 12);
+        assert!(again.carrier && later.unwrap().carrier);
         let rule = Rule {
             down_limit: Some(5000),
             ..Default::default()
@@ -1183,6 +1214,34 @@ mod tests {
             store.save_rule(key, Rule::default(), None).unwrap();
         }
         assert!(store.rules().unwrap().is_empty());
+    }
+
+    #[test]
+    fn what_the_person_says_about_a_carrier_comes_first() {
+        let store = store();
+        let save = |key, found| {
+            store
+                .save_app(key, r"C:\a.exe", "A", None, found, 5)
+                .unwrap()
+        };
+        let (plain, proxy) = (save("plain", false), save("proxy", true));
+        let known = |id| {
+            let apps = store.apps().unwrap();
+            let app = apps.into_iter().map(|(_, app)| app).find(|a| a.id == id);
+            app.map(|a| (a.carrier, a.carrier_choice)).unwrap()
+        };
+        let choose = |id, choice| store.save_carrier_choice(id, choice, false).unwrap();
+        assert_eq!(known(plain.id), (false, None));
+        assert!(choose(plain.id, Some(true)) && !choose(proxy.id, Some(false)));
+        assert_eq!(known(plain.id), (true, Some(true)));
+        // Seeing it again changes neither.
+        assert!(save("plain", false).carrier && !save("proxy", true).carrier);
+        assert_eq!(known(proxy.id), (false, Some(false)));
+        // And without a choice, what was found out counts again.
+        assert!(!choose(plain.id, None) && choose(proxy.id, None));
+        assert_eq!(known(plain.id), (false, None));
+        assert!(store.save_carrier_choice(plain.id, None, true).unwrap());
+        assert!(store.save_carrier_choice(999, None, true).is_err());
     }
 
     #[test]
@@ -1253,6 +1312,41 @@ mod tests {
         assert_eq!(of(Subject::App(4), Some(2)).access, Access::Allowed);
         assert_eq!(store.blocks().unwrap().len(), 1);
         assert!(store.vpn_only().unwrap() && store.groups().unwrap().is_empty());
+    }
+
+    #[test]
+    fn version_4_keeps_its_rules_and_apps() {
+        let db = Connection::open_in_memory().unwrap();
+        for tables in [SCHEMA, DETAIL_TABLE, LIMIT_TABLES, RULE_TABLES] {
+            db.execute_batch(tables).unwrap();
+        }
+        db.execute_batch(
+            r"INSERT INTO apps VALUES (1, 'v', 'C:\v2ray.exe', 'v2ray', NULL, 5, 1),
+                                     (2, 'g', 'C:\game.exe', 'Game', NULL, 6, 0);
+             INSERT INTO rules VALUES (2, 0, 0, 3, 60, 120, 9000, NULL, 0);
+             INSERT INTO meta VALUES ('recording_since', 777);
+             PRAGMA user_version = 4;",
+        )
+        .unwrap();
+        db.set_prepared_statement_cache_capacity(16);
+        let store = Store::prepare(db, 5000).unwrap();
+        let apps = store.apps().unwrap();
+        let apps: Vec<_> = apps
+            .iter()
+            .map(|(key, a)| (&key[..], a.id, a.carrier, a.carrier_choice))
+            .collect();
+        assert_eq!(apps, [("v", 1, true, None), ("g", 2, false, None)]);
+        let rules = store.rules().unwrap();
+        let (key, rule) = rules.iter().next().unwrap();
+        assert_eq!((rules.len(), key.target), (1, Target::app(2)));
+        assert_eq!(key.schedule.map(|s| (s.days, s.from)), Some((3, 60)));
+        assert_eq!(rule.down_limit, Some(9000));
+        assert_eq!(store.recording_since, 777);
+        let version: i64 = store
+            .db
+            .query_row("PRAGMA user_version", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(version, SCHEMA_VERSION);
     }
 
     #[test]

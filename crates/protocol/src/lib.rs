@@ -21,7 +21,7 @@ pub const PIPE_NAME: &str = r"\\.\pipe\netsnitch";
 pub const SERVICE_NAME: &str = "NetSnitch";
 pub const SERVICE_EXE: &str = "netsnitch-service.exe";
 /// Bumped whenever a message changes shape. Mismatched peers refuse to talk.
-pub const PROTOCOL_VERSION: u32 = 4;
+pub const PROTOCOL_VERSION: u32 = 5;
 /// Larger frames are treated as a protocol error, never allocated.
 pub const MAX_FRAME: usize = 16 * 1024 * 1024;
 /// Finest resolution kept forever. Fifteen minutes divides every real UTC
@@ -163,11 +163,22 @@ pub struct AppInfo {
     /// Set when this is one Windows service inside a shared `svchost.exe`.
     pub service: Option<String>,
     pub first_seen: UnixTime,
-    /// A VPN client or local proxy: it moves other apps' bytes.
+    /// A VPN client or local proxy: it moves other apps' bytes. This is what
+    /// the person chose, or else what the service found out.
     pub carrier: bool,
+    /// What the person chose, if they did not leave it to the service.
+    pub carrier_choice: Option<bool>,
     /// Whether [`Rule::access`] can be set for it. False for service hosts and
     /// kernel traffic, where going by path would hit unrelated services.
     pub can_block: bool,
+}
+
+impl AppInfo {
+    /// Whether [`Catalog::vpn_only`] lets it through if it is a carrier. That
+    /// goes by path as well, and always lets kernel traffic through.
+    pub fn can_pass_vpn_only(&self) -> bool {
+        self.can_block || self.path == "System"
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -722,6 +733,12 @@ pub enum Request {
         destination: Destination,
     },
     SetVpnOnly(bool),
+    /// Says whether an app is a VPN client or local proxy. `None` leaves it to
+    /// the service to find out.
+    SetCarrier {
+        app: AppId,
+        carrier: Option<bool>,
+    },
     /// `None` for the network means the whole PC, `None` for the allowance
     /// removes it.
     SetAllowance {

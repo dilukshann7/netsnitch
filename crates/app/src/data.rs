@@ -133,6 +133,13 @@ pub struct Data {
     events: Receiver<Event>,
 }
 
+fn carriers(catalog: &Catalog) -> Vec<AppId> {
+    let carriers = catalog.apps.iter().filter(|a| a.carrier);
+    let mut carriers: Vec<_> = carriers.map(|a| a.id).collect();
+    carriers.sort_unstable();
+    carriers
+}
+
 impl Data {
     /// Starts the worker. `wake` is called after every event so the UI redraws.
     pub fn spawn(connect: Connect, wake: impl Fn() + Clone + Send + 'static) -> Self {
@@ -237,9 +244,11 @@ impl Data {
                     .enumerate()
                     .map(|(i, n)| (n.id, i))
                     .collect();
-                if catalog.groups != self.catalog.groups {
-                    // What was found out about a group was about other apps.
-                    let about = |r: &Request| matches!(r, Request::Analyze { filter, .. } if filter.group.is_some());
+                let recounted = carriers(&catalog) != carriers(&self.catalog);
+                if recounted || catalog.groups != self.catalog.groups {
+                    // What was found out about a group was about other apps,
+                    // and a new VPN or proxy changes everyone's numbers.
+                    let about = |r: &Request| matches!(r, Request::Analyze { filter, .. } if recounted || filter.group.is_some());
                     let stale = self.cache.iter_mut().filter(|e| about(&e.request));
                     stale.for_each(|e| e.fetched = None);
                 }
@@ -346,6 +355,17 @@ impl Data {
     pub fn is_changing(&self, target: Target) -> bool {
         let about = |r: &Request| matches!(r, Request::SetRule { key, .. } if key.target == target);
         self.pending.iter().any(about)
+    }
+
+    /// What the person said about an app being a VPN or proxy, even if that is
+    /// still on its way.
+    pub fn carrier_choice(&self, app: AppId) -> Option<bool> {
+        let about = |r: &Request| match r {
+            Request::SetCarrier { app: own, carrier } if *own == app => Some(*carrier),
+            _ => None,
+        };
+        let pending = self.pending.iter().rev().find_map(about);
+        pending.unwrap_or_else(|| self.app(app)?.carrier_choice)
     }
 
     pub fn reconnect(&self) {
@@ -561,7 +581,9 @@ impl Data {
         };
         Way {
             app,
-            carrier: self.app(app).is_some_and(|a| a.carrier),
+            carrier: self
+                .app(app)
+                .is_some_and(|a| a.carrier && a.can_pass_vpn_only()),
             network,
             scope,
             proxy: proxy.filter(|_| scope == Scope::Proxied),

@@ -92,6 +92,10 @@ pub fn inverse(data: &Data, change: &Change) -> Option<Change> {
             Request::SetVpnOnly(_) => {
                 requests.push(Request::SetVpnOnly(data.catalog.vpn_only));
             }
+            Request::SetCarrier { app, .. } => requests.push(Request::SetCarrier {
+                app: *app,
+                carrier: data.carrier_choice(*app),
+            }),
             Request::SetAllowance { network, .. } => requests.push(Request::SetAllowance {
                 network: *network,
                 allowance: data.allowance(*network).map(|a| a.allowance),
