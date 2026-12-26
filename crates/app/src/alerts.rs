@@ -1,8 +1,8 @@
-//! What the bell has already told: apps seen online for the first time, and
-//! allowances that ran low or out. Remembered between runs.
+//! What the bell or the tray has already told: apps seen online for the first
+//! time, and allowances that ran low or out. Remembered between runs.
 
 use std::collections::HashSet;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 
 use netsnitch_protocol::{AllowanceState, NetworkId, UnixTime};
 
@@ -50,15 +50,24 @@ pub struct Seen {
 }
 
 impl Seen {
-    pub fn load() -> Self {
-        let Some(base) = std::env::var_os("LOCALAPPDATA") else {
+    /// The window and the tray each have a file of their own.
+    pub fn load(name: &str) -> Self {
+        let Some(folder) = crate::prefs::folder() else {
             return Self::default();
         };
-        let file = Path::new(&base).join("NetSnitch").join("new-apps-seen");
+        let file = folder.join(name);
         let text = std::fs::read_to_string(&file).unwrap_or_default();
         Self {
             file: Some(file),
             ..Self::read(&text)
+        }
+    }
+
+    /// Knows the apps up to a moment, and is not remembered. For the demo.
+    pub fn since(apps: UnixTime) -> Self {
+        Self {
+            apps,
+            ..Self::default()
         }
     }
 

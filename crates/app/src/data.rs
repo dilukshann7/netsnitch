@@ -18,8 +18,10 @@ use netsnitch_protocol::{
     Scope, Scoped, Status, TICK_HISTORY, Target, Tick, Traffic, active_rules, attribute,
 };
 
+use crate::demo::Demo;
 use crate::policy::{Members, Policy, Verdict, Way, applying};
 use crate::schedule::{self, Moment};
+use crate::time::Clock;
 
 /// Something that answers requests: the service, or generated demo data.
 pub trait Backend: Send {
@@ -33,6 +35,16 @@ impl Backend for Client {
 }
 
 pub type Connect = Arc<dyn Fn() -> io::Result<Box<dyn Backend>> + Send + Sync>;
+
+/// The service, or something that makes up what it would say.
+pub fn source(demo: bool) -> Connect {
+    if demo {
+        let demo = Demo::new(Clock::System);
+        Arc::new(move || Ok(Box::new(demo.clone())))
+    } else {
+        Arc::new(|| Client::connect().map(|c| Box::new(c) as Box<dyn Backend>))
+    }
+}
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Link {
@@ -169,6 +181,10 @@ impl Data {
                 .run(connect)
             })
             .expect("the system can start a thread");
+        Self::new(commands, questions, events)
+    }
+
+    fn new(commands: Sender<Command>, questions: Sender<Request>, events: Receiver<Event>) -> Self {
         Self {
             link: Link::Connecting,
             loaded: false,
@@ -192,6 +208,22 @@ impl Data {
             questions,
             events,
         }
+    }
+
+    /// Without any service, for tests that say themselves what it knows.
+    #[cfg(test)]
+    pub fn unconnected() -> Self {
+        let (commands, _) = mpsc::channel();
+        let (questions, _) = mpsc::channel();
+        let (_, events) = mpsc::channel();
+        Self::new(commands, questions, events)
+    }
+
+    #[cfg(test)]
+    pub fn show(&mut self, link: Link, status: Status, catalog: Catalog) {
+        self.apply(Event::Catalog(catalog));
+        self.apply(Event::Live(Vec::new(), status));
+        self.apply(Event::Link(link));
     }
 
     /// Applies everything the worker sent since the last frame.
