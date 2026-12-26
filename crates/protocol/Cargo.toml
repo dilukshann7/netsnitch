@@ -1,0 +1,10 @@
+[package]
+name = "netsnitch-protocol"
+description = "Messages and named-pipe client shared by the NetSnitch UI and its collector service"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+postcard.workspace = true
+serde.workspace = true
