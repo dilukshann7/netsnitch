@@ -228,6 +228,9 @@ impl Engine {
                     Some(state.remove_block(*destination).map(|()| Response::Done))
                 }
                 Request::SetVpnOnly(on) => Some(state.set_vpn_only(*on).map(|()| Response::Done)),
+                Request::SetCarrier { app, carrier } => {
+                    Some(state.set_carrier(*app, *carrier).map(|()| Response::Done))
+                }
                 Request::SetAllowance { network, allowance } => Some(
                     state
                         .set_allowance(*network, *allowance)
@@ -679,7 +682,10 @@ impl State {
                 && (socket.local.ip().is_loopback() || socket.local.ip().is_unspecified());
             let system_proxy = listening && self.system_proxy_ports.contains(&socket.local.port());
             let identity = self.processes.identify(socket.pid);
-            if !system_proxy && !process::is_known_carrier(&identity.path) {
+            let looks_like_one = system_proxy || process::is_known_carrier(&identity.path);
+            let known = self.apps.get(&identity.key);
+            let choice = known.and_then(|app| app.carrier_choice);
+            if !choice.unwrap_or(looks_like_one) {
                 continue;
             }
             carrier_pids.insert(socket.pid);
@@ -688,7 +694,7 @@ impl State {
             }
             // SOCKS over UDP uses the same number, so the port says enough.
             ports.insert(socket.local.port());
-            let Some(app) = self.carrier_app(&identity) else {
+            let Some(app) = self.carrier_app(&identity, looks_like_one) else {
                 continue;
             };
             match found.iter_mut().find(|proxy| proxy.app == app) {
@@ -725,20 +731,19 @@ impl State {
         {
             return Some(app.id);
         }
-        let carrier = process::is_known_carrier(&identity.path)
-            || self.apps.get(&identity.key).is_some_and(|app| app.carrier);
-        self.save_app(identity, carrier)
+        self.save_app(identity, process::is_known_carrier(&identity.path))
     }
 
-    /// Same, for an app that turned out to be a proxy.
-    fn carrier_app(&mut self, identity: &Identity) -> Option<AppId> {
+    /// Same, for a proxy. `found` is whether it was recognised as one, rather
+    /// than only marked by the person.
+    fn carrier_app(&mut self, identity: &Identity, found: bool) -> Option<AppId> {
         match self.apps.get(&identity.key) {
             Some(app) if app.carrier && app.path == identity.path => Some(app.id),
-            _ => self.save_app(identity, true),
+            _ => self.save_app(identity, found),
         }
     }
 
-    fn save_app(&mut self, identity: &Identity, carrier: bool) -> Option<AppId> {
+    fn save_app(&mut self, identity: &Identity, found_carrier: bool) -> Option<AppId> {
         let name = process::display_name(identity);
         let service = identity.service.as_ref().map(|s| s.names.as_str());
         let app = self
@@ -748,7 +753,7 @@ impl State {
                 &identity.path,
                 &name,
                 service,
-                carrier,
+                found_carrier,
                 now(),
             )
             .ok()?;
@@ -994,6 +999,20 @@ impl State {
         Ok(())
     }
 
+    fn set_carrier(&mut self, app: AppId, choice: Option<bool>) -> Result<(), String> {
+        let app = self.apps.values_mut().find(|known| known.id == app);
+        let app = app.ok_or("no such app")?;
+        app.carrier = self
+            .store
+            .save_carrier_choice(app.id, choice, process::is_known_carrier(&app.path))
+            .map_err(|e| e.to_string())?;
+        app.carrier_choice = choice;
+        self.revision += 1;
+        // Whoever goes through it is told apart by its ports from here on.
+        self.refresh_proxies();
+        Ok(())
+    }
+
     fn set_allowance(
         &mut self,
         network: Option<NetworkId>,
@@ -1096,6 +1115,7 @@ impl State {
             | Request::AddBlock { .. }
             | Request::RemoveBlock { .. }
             | Request::SetVpnOnly(_)
+            | Request::SetCarrier { .. }
             | Request::SetAllowance { .. } => {
                 unreachable!("handled by Engine::answer")
             }
@@ -1382,6 +1402,51 @@ mod tests {
             let saved: HashMap<_, _> = state.store.apps().unwrap().into_iter().collect();
             assert_eq!(saved, state.apps);
         }
+    }
+
+    #[test]
+    fn a_program_can_be_marked_as_a_proxy() {
+        // This program listens, as a proxy with an unknown name would.
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let proxy = listener.local_addr().unwrap();
+        let mut state = state("marked");
+        state.sockets = net::sockets().unwrap();
+        let pid = std::process::id();
+        let me = state.processes.identify(pid);
+        let me = state.app_id(&me).unwrap();
+        let browser: SocketAddr = "127.0.0.1:5000".parse().unwrap();
+        let carrier = |state: &State| {
+            let app = state.apps.values().find(|app| app.id == me).unwrap();
+            let listed = state.proxies.iter().any(|p| p.app == me);
+            // Another program's traffic to it, and its own.
+            let scopes = [4, pid].map(|pid| state.scope(pid, browser, proxy));
+            (app.carrier, listed, scopes)
+        };
+        let ordinary = (false, false, [Scope::Local; 2]);
+        state.refresh_proxies();
+        assert_eq!(carrier(&state), ordinary);
+
+        let revision = state.revision;
+        state.set_carrier(me, Some(true)).unwrap();
+        let marked = (true, true, [Scope::Proxied, Scope::Local]);
+        assert_eq!(carrier(&state), marked);
+        assert!(state.revision > revision, "the window has to hear of it");
+        let let_through = |state: &State| {
+            let gates = state.enforcement(&Zoned::now()).1;
+            let path = &state.apps.values().find(|app| app.id == me).unwrap().path;
+            gates.iter().any(|g| g.open && g.app.as_ref() == Some(path))
+        };
+        state.set_vpn_only(true).unwrap();
+        assert!(let_through(&state));
+
+        // Even if Windows' proxy setting points at it.
+        state.system_proxy_ports = [proxy.port()].into();
+        state.set_carrier(me, Some(false)).unwrap();
+        assert_eq!(carrier(&state), ordinary);
+        assert!(!let_through(&state));
+        state.set_carrier(me, None).unwrap();
+        assert_eq!(carrier(&state), marked, "it is found out again");
+        assert!(state.set_carrier(999, None).is_err());
     }
 
     #[test]

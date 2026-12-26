@@ -618,6 +618,9 @@ fn details(ui: &mut Ui, flow: &mut Flow, app: &AppInfo, state: &mut State, cx: &
     flow.heading(ui, "Groups");
     groups::of_app(ui, flow, app.id, cx);
 
+    flow.heading(ui, "VPN or proxy");
+    carrier_editor(ui, flow, app, cx);
+
     flow.heading(ui, "Last 14 days");
     let edges = time::day_edges(&cx.now, 14);
     let label = "See in Analytics";
@@ -690,6 +693,40 @@ fn details(ui: &mut Ui, flow: &mut Flow, app: &AppInfo, state: &mut State, cx: &
 
     flow.heading(ui, "Addresses");
     addresses(ui, flow, app, state.span, cx);
+}
+
+/// Whether the app moves other apps' traffic, for when that is not recognised.
+fn carrier_editor(ui: &mut Ui, flow: &mut Flow, app: &AppInfo, cx: &mut Cx<'_>) {
+    let text = "Does it carry other apps' traffic? Then that traffic counts for those apps, not for this one.";
+    flow.words(ui, text, theme::SMALL, 0.0);
+    flow.y += 8.0;
+    let mut choice = cx.data.carrier_choice(app.id);
+    let options = [
+        (None, "Automatic"),
+        (Some(true), "Yes"),
+        (Some(false), "No"),
+    ];
+    if widgets::tabs(ui, flow.take(34.0), &mut choice, &options) {
+        cx.actions.push(Action::change(Request::SetCarrier {
+            app: app.id,
+            carrier: choice,
+        }));
+    }
+    flow.y += 8.0;
+    let what = match choice {
+        None if app.carrier => "NetSnitch thinks so.",
+        None => "NetSnitch does not think so.",
+        Some(_) => {
+            "Earlier traffic is counted anew too, except what apps sent through a local proxy."
+        }
+    };
+    // It opens a way out, so this is said before anything is chosen.
+    let passes = if app.can_pass_vpn_only() {
+        "A VPN or proxy gets online even with \"Only through a VPN or proxy\" switched on."
+    } else {
+        "\"Only through a VPN or proxy\" blocks it either way, as Windows cannot let a single service through."
+    };
+    flow.words(ui, &format!("{what} {passes}"), theme::SMALL, 0.0);
 }
 
 /// Limits and access of one app, on any network or on one.

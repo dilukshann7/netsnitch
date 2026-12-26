@@ -330,6 +330,14 @@ pub fn done(data: &Data, change: &Change, undo: Option<&Change>, cal: &Calendar)
         }
         Request::SetVpnOnly(true) => "Only VPN and proxy traffic may pass now".into(),
         Request::SetVpnOnly(false) => "Traffic may pass without a VPN again".into(),
+        Request::SetCarrier { app, carrier } => {
+            let name = data.app_name(*app);
+            match carrier {
+                Some(true) => format!("{name} counts as a VPN or proxy now"),
+                Some(false) => format!("{name} no longer counts as a VPN or proxy"),
+                None => format!("NetSnitch finds out by itself what {name} is again"),
+            }
+        }
         Request::SetAllowance { network, allowance } => {
             let what = if allowance.is_some() {
                 "saved"

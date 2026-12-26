@@ -122,6 +122,10 @@ fn scenes() -> Vec<Scene> {
         demo("apps", apps),
         demo("apps-detail", detail),
         demo("apps-carrier", carrier),
+        Scene {
+            size: vec2(1280.0, 1500.0),
+            ..demo("apps-detail-all", detail)
+        },
         demo("apps-service", service),
         demo("apps-search-none", |a| {
             a.page = Page::Apps;

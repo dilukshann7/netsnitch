@@ -255,6 +255,9 @@ pub struct Demo {
     groups: Arc<Mutex<Groups>>,
     pub blocks: Vec<Block>,
     pub vpn_only: bool,
+    /// What the person said about apps being a VPN or proxy. This only changes
+    /// how the window counts them, not what the demo makes up.
+    carrier_choices: HashMap<AppId, bool>,
     pub allowances: Vec<(Option<NetworkId>, Allowance)>,
     /// Whether the VPN is connected and the proxy is running.
     pub vpn_up: bool,
@@ -348,6 +351,7 @@ impl Demo {
             groups: Arc::default(),
             blocks,
             vpn_only: false,
+            carrier_choices: HashMap::new(),
             allowances: vec![(Some(WIFI), monthly)],
             vpn_up: true,
             proxy_up: true,
@@ -496,6 +500,11 @@ impl Demo {
         }
     }
 
+    fn is_carrier(&self, app: AppId) -> bool {
+        let choice = self.carrier_choices.get(&app).copied();
+        choice.unwrap_or(matches!(app, V2RAY | OPENVPN))
+    }
+
     /// How an app gets online with the VPN and the proxy as they are.
     fn way(&self, index: usize) -> Way {
         let app = index as AppId + 1;
@@ -507,7 +516,7 @@ impl Demo {
         };
         Way {
             app,
-            carrier: matches!(app, V2RAY | OPENVPN),
+            carrier: self.is_carrier(app),
             network: Some(network),
             scope,
             proxy,
@@ -681,7 +690,8 @@ impl Demo {
                 name: a.name.into(),
                 service: a.service.map(Into::into),
                 first_seen: self.started - a.age * 86_400 - 2 * 3600 - i as i64 * 600,
-                carrier: matches!(i as AppId + 1, V2RAY | OPENVPN),
+                carrier: self.is_carrier(i as AppId + 1),
+                carrier_choice: self.carrier_choices.get(&(i as AppId + 1)).copied(),
                 can_block: a.service.is_none() && a.path.contains('\\'),
             })
             .collect();
@@ -1036,6 +1046,16 @@ impl Backend for Demo {
             }
             Request::SetVpnOnly(on) => {
                 self.vpn_only = *on;
+                self.changed()
+            }
+            Request::SetCarrier { app, carrier } => {
+                if !(1..=APPS.len() as AppId).contains(app) {
+                    return Err(refused("no such app"));
+                }
+                match carrier {
+                    Some(carrier) => self.carrier_choices.insert(*app, *carrier),
+                    None => self.carrier_choices.remove(app),
+                };
                 self.changed()
             }
             Request::SetAllowance { network, allowance } => {

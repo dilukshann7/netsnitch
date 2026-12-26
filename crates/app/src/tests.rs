@@ -23,6 +23,7 @@ const STEAM: AppId = 5;
 const WINDOWS_UPDATE: AppId = 9;
 const PRINTER: AppId = 13;
 
+mod carriers;
 mod groups;
 mod times;
 
@@ -35,6 +36,7 @@ fn is_change(request: &Request) -> bool {
             | Request::AddBlock { .. }
             | Request::RemoveBlock { .. }
             | Request::SetVpnOnly(_)
+            | Request::SetCarrier { .. }
             | Request::SetAllowance { .. }
             | Request::SaveGroup { .. }
             | Request::RemoveGroup(_)
@@ -665,6 +667,34 @@ mod analytics {
 
     fn at(text: &str) -> i64 {
         crate::time::seconds(&format!("{text}[Asia/Colombo]").parse().unwrap())
+    }
+
+    /// Answers about the past are kept for a while, but not past this.
+    #[test]
+    fn a_newly_marked_proxy_is_worked_into_the_past() {
+        let (mut robot, asked) = open();
+        let past = Timeframe::Fixed {
+            from: at("2026-12-10T00:00:00"),
+            to: at("2026-12-12T00:00:00"),
+        };
+        robot.app.analytics.open(past, Filter::default());
+        robot.settle();
+        let visit_apps = |robot: &mut Robot, mark: bool| {
+            asked.lock().unwrap().clear();
+            robot.app.page = Page::Apps;
+            robot.app.apps.open(CHROME);
+            robot.settle();
+            if mark {
+                robot.scroll_to("Automatic");
+                robot.click("Yes");
+                robot.settle();
+            }
+            robot.app.page = Page::Analytics;
+            robot.settle();
+            asked.lock().unwrap().len()
+        };
+        assert_eq!(visit_apps(&mut robot, false), 0, "it is still known");
+        assert!(visit_apps(&mut robot, true) > 0);
     }
 
     impl Robot {

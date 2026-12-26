@@ -83,7 +83,7 @@ or at certain times.
   website cannot be blocked by name, only its addresses, and those are often
   shared with other sites.
 - **VPN or proxy only** lets internet traffic out through a VPN adapter or a
-  known VPN or proxy program, and nothing else.
+  VPN or proxy program, whether known or marked as one, and nothing else.
 - **Data allowances** count what a network or the whole PC uses per day, week or
   month. Once used up they warn, slow down or block until the next period. The
   check runs once a second, so a fast download can go slightly over.
@@ -104,10 +104,15 @@ records every hop but counts the bytes once: the total is what left through the
 real network adapter, apps keep the bytes they used, and the VPN or proxy is
 left with only its own overhead.
 
-A proxy is recognised by its program name or because Windows' proxy setting
-points at it. An unrecognised one shows up as an app that uses a lot of data,
-and Analytics counts what it carries twice. The total on the Overview page and
-data allowances are still right.
+A VPN or proxy is recognised by its program name or because Windows' proxy
+setting points at it. An unrecognised one shows up as an app that uses a lot of
+data, and Analytics counts what a VPN carries twice. The total on the Overview
+page and data allowances are still right.
+
+If that happens, open the program on the Apps page and answer **VPN or proxy**
+with *Yes*. *No* is for one that was recognised by mistake. This also corrects
+earlier traffic, except what apps sent through a local proxy: that was recorded
+as traffic within the PC, and counts for the apps only from then on.
 
 ## Your data
 
