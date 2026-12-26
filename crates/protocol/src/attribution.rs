@@ -102,6 +102,24 @@ mod tests {
     }
 
     #[test]
+    fn a_vpn_in_front_of_a_proxy_counts_once() {
+        let app = Scoped {
+            vpn: traffic(1000, 100),
+            ..Default::default()
+        };
+        let tunnel = Scoped {
+            proxied: traffic(1010, 110),
+            ..Default::default()
+        };
+        let proxy = Scoped {
+            internet: traffic(1050, 120),
+            ..Default::default()
+        };
+        let split = attribute(&[(app, false), (tunnel, true), (proxy, true)]);
+        assert_eq!(split, [traffic(1000, 100), Traffic::ZERO, traffic(50, 20)]);
+    }
+
+    #[test]
     fn two_carriers_share_the_deduction() {
         let app = Scoped {
             vpn: traffic(900, 0),

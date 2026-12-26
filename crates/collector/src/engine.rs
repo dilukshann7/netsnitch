@@ -361,8 +361,16 @@ impl State {
         store.compact(now())?;
         store.prune(now())?;
         let allowances = store.allowances()?;
+        let mut apps: HashMap<String, AppInfo> = store.apps()?.into_iter().collect();
+        // Seen by a version that did not know them for a VPN or proxy yet.
+        for (key, app) in &mut apps {
+            if !app.carrier && process::is_known_carrier(&app.path) {
+                let service = app.service.as_deref();
+                *app = store.save_app(key, &app.path, &app.name, service, true, now())?;
+            }
+        }
         let mut state = Self {
-            apps: store.apps()?.into_iter().collect(),
+            apps,
             networks: store.networks()?.into_iter().collect(),
             rules: store.rules()?,
             groups: store.groups()?,
@@ -1352,6 +1360,28 @@ mod tests {
             state.scope(40, browser, "127.0.0.1:3000".parse().unwrap()),
             Scope::Local
         );
+    }
+
+    #[test]
+    fn a_vpn_program_seen_before_it_was_known_becomes_a_carrier() {
+        let file = std::env::temp_dir().join(format!("netsnitch-known-{}.db", std::process::id()));
+        _ = std::fs::remove_file(&file);
+        let store = Store::open(&file, now()).unwrap();
+        let save = |path| store.save_app(path, path, "x", None, false, 5).unwrap();
+        let (tunnel, game) = (save(r"C:\badvpn-tun2socks.exe"), save(r"C:\game.exe"));
+        drop(store);
+        // Saved for good, not only for this run.
+        for _ in 0..2 {
+            let state = State::new(Store::open(&file, now()).unwrap()).unwrap();
+            let expected = AppInfo {
+                carrier: true,
+                ..tunnel.clone()
+            };
+            assert_eq!(state.apps[&tunnel.path], expected);
+            assert_eq!(state.apps[&game.path], game);
+            let saved: HashMap<_, _> = state.store.apps().unwrap().into_iter().collect();
+            assert_eq!(saved, state.apps);
+        }
     }
 
     #[test]

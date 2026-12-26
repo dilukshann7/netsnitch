@@ -85,6 +85,10 @@ pub fn analyze(db: &Connection, query: &Query) -> Result<Analysis> {
         let mut bytes = traffic(row, 4)?;
         let interval = interval_of(bucket);
         if scope != Scope::Lan && query.carriers.contains(&app) {
+            // Handed from one carrier to the next, which has it as its own.
+            if scope == Scope::Proxied {
+                continue;
+            }
             bytes = carriage[interval].own(bytes);
         }
         let mut connections = 0;
@@ -509,6 +513,56 @@ mod tests {
             (Key::App(GAME), 1080),
             (Key::App(PROXY), 100),
         ];
+        assert_eq!(down(&apps), expected);
+    }
+
+    /// A game's traffic goes into a VPN adapter, from there through tun2socks
+    /// to a local proxy, and out through that.
+    #[test]
+    fn a_vpn_in_front_of_a_proxy_counts_once() {
+        const TUNNEL: AppId = 4;
+        let mut store = Store::in_memory(0);
+        let mut pending = Pending::default();
+        let at = NOW - 3600;
+        for (app, network, scope, ip, service, down, up) in [
+            (GAME, 9, Scope::Vpn, "93.184.216.34", HTTPS, 1000, 100),
+            (TUNNEL, 9, Scope::Proxied, "127.0.0.1", SOCKS, 1010, 110),
+            (PROXY, 7, Scope::Internet, "203.0.113.9", HTTPS, 1050, 120),
+        ] {
+            let bytes = Traffic { down, up };
+            let usage = (bucket_of(at), app, network, scope);
+            pending.usage.insert(usage, bytes);
+            let key = DetailKey {
+                minute: at,
+                app,
+                network,
+                scope,
+                ip: ip.parse().unwrap(),
+                service,
+            };
+            let entry = Detail {
+                bytes,
+                connections: 1,
+                first_seen: at,
+                last_seen: at,
+            };
+            pending.detail.insert(key, entry);
+        }
+        store.flush(&mut pending).unwrap();
+        let fixture = Fixture {
+            store,
+            carriers: [PROXY, TUNNEL].into(),
+        };
+        let real = Traffic {
+            down: 1050,
+            up: 120,
+        };
+        for by in [Dimension::App, Dimension::Network, Dimension::Connection] {
+            let found = fixture.ask(&ALL, Filter::default(), by);
+            assert_eq!(found.total, [real], "{by:?}");
+        }
+        let apps = fixture.ask(&ALL, Filter::default(), Dimension::App);
+        let expected = [(Key::App(GAME), 1000), (Key::App(PROXY), 50)];
         assert_eq!(down(&apps), expected);
     }
 
