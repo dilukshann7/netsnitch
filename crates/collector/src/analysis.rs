@@ -214,9 +214,18 @@ fn carriage(
     // The small table will do if no interval cuts through its buckets.
     let whole = edges.iter().all(|&edge| edge == bucket_of(edge));
     let table = if whole { "usage" } else { "detail" };
+    // Sorted, so that the same carriers find the same prepared statement.
+    let mut carriers: Vec<_> = query.carriers.iter().copied().collect();
+    carriers.sort_unstable();
+    let carriers: Vec<String> = carriers.iter().map(AppId::to_string).collect();
+    let [internet, vpn, proxied] = [Scope::Internet, Scope::Vpn, Scope::Proxied].map(scope_code);
+    // Only what `Carriage::add` looks at, which leaves out most rows. It sums
+    // them itself: grouping here would make SQLite sort the whole timeframe.
     let mut rows = db.prepare_cached(&format!(
-        "SELECT bucket, app, scope, SUM(down), SUM(up) FROM {table}
-         WHERE bucket >= ?1 AND bucket < ?2 GROUP BY bucket, app, scope"
+        "SELECT bucket, app, scope, down, up FROM {table}
+         WHERE bucket >= ?1 AND bucket < ?2 AND scope IN ({vpn},
+             CASE WHEN app IN ({}) THEN {internet} ELSE {proxied} END)",
+        carriers.join(", ")
     ))?;
     let mut rows = rows.query([first, last])?;
     while let Some(row) = rows.next()? {
