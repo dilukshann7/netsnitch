@@ -25,8 +25,9 @@ use std::sync::mpsc;
 use std::time::Duration;
 
 const USAGE: &str = "\
-netsnitch-service install --user <SID>   install and start the service (needs admin)
+netsnitch-service install [--user <SID>] install and start the service (needs admin)
 netsnitch-service uninstall [--purge]    remove it; --purge also deletes recorded usage
+                                         both: --quiet for no message box on errors
 netsnitch-service run [--pipe <name>] [--data <folder>] [--seconds <n>]
                                          record in the foreground, for development";
 
@@ -38,12 +39,12 @@ fn main() {
             .and_then(|at| args.get(at + 1))
             .cloned()
     };
+    let flag = |name: &str| args.iter().any(|arg| arg == name);
+    let quiet = flag("--quiet");
     let result = match args.first().map(String::as_str) {
         Some("service") => service::run(),
-        Some("install") => install::report(install::install(option("--user").as_deref())),
-        Some("uninstall") => {
-            install::report(install::uninstall(args.iter().any(|arg| arg == "--purge")))
-        }
+        Some("install") => install::report(install::install(option("--user").as_deref()), quiet),
+        Some("uninstall") => install::report(install::uninstall(flag("--purge")), quiet),
         Some("run") => run_in_foreground(
             option("--pipe").unwrap_or_else(|| netsnitch_protocol::PIPE_NAME.into()),
             option("--data").map_or_else(std::env::temp_dir, PathBuf::from),

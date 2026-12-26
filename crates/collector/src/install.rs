@@ -25,7 +25,7 @@ use windows::Win32::UI::Shell::{
 use windows::Win32::UI::WindowsAndMessaging::{MB_ICONERROR, MB_OK, MessageBoxW};
 use windows::core::{GUID, HSTRING, PCWSTR, PWSTR, w};
 
-use crate::security::{Descriptor, is_valid_sid, sid_text};
+use crate::security::{Descriptor, current_user_sid, is_valid_sid, session_user_sid, sid_text};
 use crate::store::BACKUP;
 
 /// Installed next to the program; needed only once a limit is set.
@@ -33,9 +33,16 @@ const DRIVER_FILES: [&str; 3] = ["WinDivert.dll", "WinDivert64.sys", "WinDivert-
 
 const ADMINS_ONLY: &str = "O:BAD:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)";
 
+/// `user` may connect to the service. Without one it is whoever is signed in
+/// here, which need not be the administrator that approved the setup.
 pub fn install(user: Option<&str>) -> io::Result<()> {
-    let user = user.filter(|sid| is_valid_sid(sid));
-    let user = user.ok_or_else(|| io::Error::other("install needs --user <SID>"))?;
+    let user = match user {
+        Some(user) => user.to_owned(),
+        None => session_user_sid().or_else(|_| current_user_sid())?,
+    };
+    if !is_valid_sid(&user) {
+        return Err(io::Error::other(format!("{user} is not a user's SID")));
+    }
     let source = own_folder()?;
     let target = program_folder()?;
     let manager = Service::manager()?;
@@ -43,10 +50,13 @@ pub fn install(user: Option<&str>) -> io::Result<()> {
         old.stop()?;
     }
 
-    std::fs::create_dir_all(&target)?;
-    copy(&std::env::current_exe()?, &target.join(SERVICE_EXE))?;
-    for file in DRIVER_FILES {
-        copy(&source.join(file), &target.join(file))?;
+    // Started from the window of an installed copy, the files are there.
+    if !same_folder(&source, &target) {
+        std::fs::create_dir_all(&target)?;
+        copy(&std::env::current_exe()?, &target.join(SERVICE_EXE))?;
+        for file in DRIVER_FILES {
+            copy(&source.join(file), &target.join(file))?;
+        }
     }
     prepare_data_folder(&data_folder()?)?;
 
@@ -64,12 +74,16 @@ pub fn uninstall(purge: bool) -> io::Result<()> {
         unsafe { DeleteService(service.0)? };
     }
     let target = program_folder()?;
-    for file in DRIVER_FILES.into_iter().chain([SERVICE_EXE]) {
-        // The driver can stay loaded until the next restart, which keeps its
-        // file in use. That is not worth failing over.
-        _ = std::fs::remove_file(target.join(file));
+    // An installed copy keeps its files, so that its window can bring the
+    // service back. Its own uninstaller removes them.
+    if !same_folder(&own_folder()?, &target) {
+        for file in DRIVER_FILES.into_iter().chain([SERVICE_EXE]) {
+            // The driver can stay loaded until the next restart, which keeps
+            // its file in use. That is not worth failing over.
+            _ = std::fs::remove_file(target.join(file));
+        }
+        _ = std::fs::remove_dir(&target);
     }
-    _ = std::fs::remove_dir(&target);
     if purge {
         let data = data_folder()?;
         for file in [
@@ -88,9 +102,10 @@ pub fn uninstall(purge: bool) -> io::Result<()> {
     Ok(())
 }
 
-/// The installer has no window or console, so problems go into a message box.
-pub fn report(result: io::Result<()>) -> io::Result<()> {
-    if let Err(error) = &result {
+/// The installer has no window or console, so problems go into a message box,
+/// unless nobody is there to close it.
+pub fn report(result: io::Result<()>, quiet: bool) -> io::Result<()> {
+    if let (Err(error), false) = (&result, quiet) {
         let text = HSTRING::from(format!("NetSnitch setup did not finish.\n\n{error}"));
         unsafe { MessageBoxW(None, &text, w!("NetSnitch"), MB_OK | MB_ICONERROR) };
     }
@@ -138,6 +153,10 @@ fn copy(from: &Path, to: &Path) -> io::Result<()> {
             Err(_) => std::thread::sleep(Duration::from_millis(200)),
         }
     }
+}
+
+fn same_folder(a: &Path, b: &Path) -> bool {
+    matches!((a.canonicalize(), b.canonicalize()), (Ok(a), Ok(b)) if a == b)
 }
 
 fn same_contents(a: &Path, b: &Path) -> bool {
