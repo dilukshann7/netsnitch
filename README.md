@@ -5,16 +5,35 @@ and which addresses they talk to. Set speed limits or block an app.
 
 Windows 10/11, x64. Written in Rust; the window is drawn on the GPU with egui.
 
-## Run it
+## Install it
+
+Download `NetSnitch-Setup` from the
+[latest release](https://github.com/dilukshann7/netsnitch/releases/latest) and
+run it. It needs administrator rights once, to install the service that records
+usage in the background, whether or not the window is open. Running a newer
+setup updates NetSnitch and keeps your history.
+
+The setup is not code-signed, so Windows may say that it comes from an unknown
+publisher: choose **More info**, then **Run anyway**. Each release lists the
+SHA-256 of its files.
+
+To remove it, use **Installed apps** in Windows' settings. It asks whether to
+keep what was recorded.
+
+There is also a zip without a setup: unpack it, open `netsnitch.exe` and press
+**Start recording**.
+
+## Build it
+
+With [Rust](https://rustup.rs) and the Visual Studio C++ build tools:
 
 ```powershell
 .\package.ps1
-.\dist\NetSnitch\netsnitch.exe
 ```
 
-On first start, press the button to install the recorder. Windows asks for
-admin rights once. From then on it records in the background, whether or not
-the window is open. `netsnitch.exe --demo` shows the window with made-up data.
+This fills `dist`. The installer is included if
+[Inno Setup 6](https://jrsoftware.org/isinfo.php) is there.
+`netsnitch.exe --demo` shows the window with made-up data.
 
 ## How it works
 
@@ -43,8 +62,9 @@ someone registered, so `cdn.example.com` counts towards `example.com`.
 
 ## Rules
 
-A rule covers everything on the PC, one network, one app, or one app on one
-network. It can limit speed, block, or allow.
+A rule covers everything on the PC, an app group, or one app, either on any
+network or on a certain one. It can limit speed, block, or allow, all the time
+or at certain times.
 
 - **Blocks:** the most precise rule decides. With everything blocked, an app
   that is allowed still works. Blocking an app cuts off all of its traffic.
@@ -53,6 +73,12 @@ network. It can limit speed, block, or allow.
   are already open are cut too.
 - **Limits** add up: traffic keeps to every limit that covers it. A limit is
   shared by all it covers.
+- **App groups** let one rule cover several apps. A rule for an app beats one
+  for its group, and a rule for a group beats one for a network or the whole PC.
+  If an app is in two groups that disagree, it is blocked.
+- **Schedules** have days and a time window, which may run past midnight. While
+  one applies, it takes over from the rule for all the time: 1 MB/s normally and
+  5 MB/s at night, or everything blocked except from 17:00 to 21:00.
 - **Blocked addresses and ports** apply to every app, whatever its rules. A
   website cannot be blocked by name, only its addresses, and those are often
   shared with other sites.
