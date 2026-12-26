@@ -95,6 +95,8 @@ pub enum Action {
     /// `None` is the whole PC.
     EditAllowance(Option<NetworkId>),
     AddBlock,
+    /// Whether to tell when this app uses unusually much.
+    Mind(AppId, bool),
     Copy(String),
     /// Suggested file name and contents.
     Export(String, Vec<format::CsvRow>),
@@ -112,6 +114,7 @@ pub struct Cx<'a> {
     pub icons: &'a mut AppIcons,
     pub now: Zoned,
     pub first_weekday: Weekday,
+    pub prefs: &'a Prefs,
     pub actions: Vec<Action>,
 }
 
@@ -347,6 +350,7 @@ impl App {
             icons: &mut self.icons,
             now: self.clock.now(),
             first_weekday: self.first_weekday,
+            prefs: &self.prefs,
             actions: Vec::new(),
         };
         widgets::inside(ui, window, ("page", page), |ui| {
@@ -391,6 +395,7 @@ impl App {
             icons: &mut self.icons,
             now: self.clock.now(),
             first_weekday: self.first_weekday,
+            prefs: &self.prefs,
             actions: Vec::new(),
         };
         let step = dialog.show(ctx, &mut cx);
@@ -632,6 +637,10 @@ impl App {
                 self.dialog = Some(self.allowance_dialog(network, known));
             }
             Action::AddBlock => self.dialog = Some(Dialog::block()),
+            Action::Mind(app, on) => {
+                self.prefs.mind(app, on);
+                self.save_prefs();
+            }
             Action::Copy(text) => {
                 self.toast(format!("Copied {text}"), true);
                 ctx.copy_text(text);

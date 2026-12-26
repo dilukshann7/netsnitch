@@ -27,6 +27,28 @@ fn notifications_are_chosen_one_by_one() {
 }
 
 #[test]
+fn one_app_can_be_left_out_of_unusual_usage() {
+    let (mut robot, _) = Robot::with_demo(false);
+    robot.app.page = Page::Apps;
+    robot.app.apps.open(STEAM);
+    robot.settle();
+    let label = "Tell me about unusual usage";
+    robot.scroll_to(label);
+    robot.click(label);
+    assert!(!robot.app.prefs.minds(STEAM) && robot.app.prefs.minds(PRINTER));
+    robot.click(label);
+    assert!(robot.app.prefs.minds(STEAM));
+    robot.app.prefs.set(Kind::Unusual, false);
+    robot.settle();
+    assert!(!robot.enabled(label), "none are told about");
+    // What a proxy moves belongs to other apps.
+    robot.app.apps.open(1);
+    robot.settle();
+    robot.scroll_to("Automatic");
+    assert!(robot.find(label).is_none());
+}
+
+#[test]
 fn the_window_shows_what_it_is_asked_for() {
     let (mut robot, _) = Robot::with_demo(false);
     let (ask, opened) = mpsc::channel();

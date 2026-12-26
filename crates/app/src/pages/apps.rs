@@ -16,6 +16,7 @@ use crate::explain;
 use crate::format;
 use crate::icons::Icon;
 use crate::policy::{Cause, Verdict};
+use crate::prefs::Kind;
 use crate::theme::{self, Face, Weight};
 use crate::timeframe::Timeframe;
 use crate::widgets::{self, Look};
@@ -618,9 +619,6 @@ fn details(ui: &mut Ui, flow: &mut Flow, app: &AppInfo, state: &mut State, cx: &
     flow.heading(ui, "Groups");
     groups::of_app(ui, flow, app.id, cx);
 
-    flow.heading(ui, "VPN or proxy");
-    carrier_editor(ui, flow, app, cx);
-
     flow.heading(ui, "Last 14 days");
     let edges = time::day_edges(&cx.now, 14);
     let label = "See in Analytics";
@@ -691,6 +689,12 @@ fn details(ui: &mut Ui, flow: &mut Flow, app: &AppInfo, state: &mut State, cx: &
         }
     }
 
+    flow.heading(ui, "VPN or proxy");
+    carrier_editor(ui, flow, app, cx);
+    if !app.carrier {
+        unusual_editor(ui, flow, app, cx);
+    }
+
     flow.heading(ui, "Addresses");
     addresses(ui, flow, app, state.span, cx);
 }
@@ -727,6 +731,27 @@ fn carrier_editor(ui: &mut Ui, flow: &mut Flow, app: &AppInfo, cx: &mut Cx<'_>) 
         "\"Only through a VPN or proxy\" blocks it either way, as Windows cannot let a single service through."
     };
     flow.words(ui, &format!("{what} {passes}"), theme::SMALL, 0.0);
+}
+
+/// Whether a notification about this app is welcome.
+fn unusual_editor(ui: &mut Ui, flow: &mut Flow, app: &AppInfo, cx: &mut Cx<'_>) {
+    flow.heading(ui, "Notifications");
+    let sent = cx.prefs.tray && cx.prefs.wants(Kind::Unusual);
+    let minds = cx.prefs.minds(app.id);
+    let setting = Setting {
+        label: "Tell me about unusual usage",
+        about: if sent {
+            "When it uses far more within an hour than it normally does."
+        } else {
+            "Switched off for all apps. The gear at the top right switches it on."
+        },
+        on: sent && minds,
+        enabled: sent,
+        alarming: false,
+    };
+    if editor::setting(ui, flow, &setting) {
+        cx.actions.push(Action::Mind(app.id, !minds));
+    }
 }
 
 /// Limits and access of one app, on any network or on one.
