@@ -61,13 +61,16 @@ the current speed and today's usage, or click it to open NetSnitch. It is a smal
 process of its own that starts when you sign in, and it sends a notification when
 
 - an app goes online for the first time,
+- an app uses unusually much: at least 500 MB within an hour, and five times what
+  a busy hour is for it,
 - a data allowance is nearly or completely used up,
 - a VPN or proxy disconnects,
 - recording, blocking or limiting stops working.
 
 While something fills the whole screen, they wait. The icon's menu pauses them
 for an hour. The gear in the window switches each kind, or
-the whole icon, off. In the zip without a setup the icon starts out switched off.
+the whole icon, off, and an app's details have a switch for unusual usage of
+just that app. In the zip without a setup the icon starts out switched off.
 
 ## Analytics
 

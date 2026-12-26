@@ -226,6 +226,16 @@ impl Data {
         self.apply(Event::Link(link));
     }
 
+    /// Answers everything that was asked, in place of the service.
+    #[cfg(test)]
+    pub fn serve(&mut self, answer: impl Fn(&Request) -> Response) {
+        let asked: Vec<_> = self.cache.iter().map(|e| e.request.clone()).collect();
+        for request in asked {
+            let result = Ok(Arc::new(answer(&request)));
+            self.apply(Event::Fetched(request, result));
+        }
+    }
+
     /// Applies everything the worker sent since the last frame.
     pub fn pump(&mut self) {
         self.frame += 1;

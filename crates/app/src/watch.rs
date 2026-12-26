@@ -2,8 +2,12 @@
 //! feeds this everything it hears from the service, once a second.
 
 use std::collections::HashMap;
+use std::time::Duration;
 
-use netsnitch_protocol::{AllowanceState, AppId, AppInfo, LimiterState, OnceUsed, UnixTime};
+use netsnitch_protocol::{
+    AllowanceState, AppId, AppInfo, BUCKET_SECS, LimiterState, OnceUsed, Request, Response, Scoped,
+    UnixTime,
+};
 
 use crate::alerts::Seen;
 use crate::app::Page;
@@ -30,6 +34,13 @@ const SERVICE_PATIENCE: i64 = 30;
 const PATIENCE: i64 = 10;
 /// Trouble that comes and goes is told once in this long.
 const REPEAT: i64 = 3600;
+/// What an app has to use within an hour to be unusual: this much, or more while
+/// there is less than a week to compare with, and so many times a busy hour.
+const UNUSUAL: u64 = 500 << 20;
+const UNUSUAL_AT_FIRST: u64 = 2 << 30;
+const UNUSUAL_TIMES: u64 = 5;
+const HOUR: i64 = 3600;
+const DAY: i64 = 24 * HOUR;
 /// Apps that turn up shortly after one another share a notification.
 const APPS_TOGETHER: i64 = 60;
 
@@ -72,13 +83,14 @@ impl Watch {
     }
 
     /// Everything that became news since the last call.
-    pub fn look(&mut self, data: &Data, cal: &Calendar) -> Vec<Note> {
+    pub fn look(&mut self, data: &mut Data, cal: &Calendar) -> Vec<Note> {
         let now = crate::time::seconds(&cal.now);
         let mut notes = self.trouble(data, now);
         if data.link == Link::Online && data.loaded {
             notes.extend(self.vpn(data, now));
             notes.extend(self.allowances(data, cal));
             notes.extend(self.apps(data, now));
+            notes.extend(self.unusual(data, now));
         }
         notes
     }
@@ -125,6 +137,71 @@ impl Watch {
             text,
             opens,
         })
+    }
+
+    /// Apps that use far more than they normally do, each at most once a day.
+    fn unusual(&mut self, data: &mut Data, now: UnixTime) -> Vec<Note> {
+        // Usage is kept by quarter hours, so this is the last one and three
+        // before it: never more than an hour.
+        let quarter = now.div_euclid(BUCKET_SECS) * BUCKET_SECS;
+        let from = quarter - HOUR + BUCKET_SECS;
+        let request = Request::Totals {
+            from,
+            to: quarter + BUCKET_SECS,
+            network: None,
+        };
+        let totals = data.get(request, Duration::from_secs(60));
+        let Some(Response::Totals(rows)) = totals.as_deref() else {
+            return Vec::new();
+        };
+        let mut notes = Vec::new();
+        for (id, used) in data.split(rows) {
+            let used = used.total();
+            if used < UNUSUAL {
+                break; // the biggest come first
+            }
+            let told = self.seen.unusual.get(&id);
+            let told = told.is_some_and(|told| (0..DAY).contains(&(now - told)));
+            let Some(app) = data.app(id).filter(|app| !app.carrier && !told) else {
+                continue;
+            };
+            let name = app.name.clone();
+            let since = data.status.as_ref().map_or(now, |s| s.recording_since);
+            let known = now - since.max(app.first_seen);
+            let request = Request::Series {
+                edges: (0..=14 * 24).rev().map(|ago| from - ago * HOUR).collect(),
+                app: Some(id),
+                network: None,
+            };
+            let hours = data.get(request, Duration::from_secs(900));
+            let Some(Response::Series(hours)) = hours.as_deref() else {
+                continue;
+            };
+            let busy = busy_hour(hours);
+            let young = known < 7 * DAY;
+            let least = if young { UNUSUAL_AT_FIRST } else { UNUSUAL };
+            if used < least.max(busy.saturating_mul(UNUSUAL_TIMES)) {
+                continue;
+            }
+            self.seen.unusual.insert(id, now);
+            self.seen.unusual.retain(|_, told| now - *told < DAY);
+            self.seen.save();
+            let normally = match busy {
+                _ if young => String::new(),
+                0..0x10_0000 => " Normally it uses next to nothing.".into(),
+                _ => format!(" A busy hour is normally {}.", format::bytes(busy)),
+            };
+            notes.push(Note {
+                kind: Kind::Unusual,
+                title: format!("Unusual usage: {name}"),
+                text: format!(
+                    "It used {} within the last hour.{normally}",
+                    format::bytes(used)
+                ),
+                opens: Opens::app(id),
+            });
+        }
+        notes
     }
 
     fn allowances(&mut self, data: &Data, cal: &Calendar) -> Vec<Note> {
@@ -230,6 +307,14 @@ impl Watch {
     }
 }
 
+/// What an app uses when it uses much: its third-busiest hour, so that one or
+/// two exceptions do not become the measure of everything after them.
+fn busy_hour(hours: &[Scoped]) -> u64 {
+    let mut hours: Vec<_> = hours.iter().map(|h| h.any_route().total()).collect();
+    hours.sort_unstable_by_key(|used| std::cmp::Reverse(*used));
+    hours.get(2).copied().unwrap_or(0)
+}
+
 /// How much is left, or what happens now that nothing is.
 fn allowance_text(data: &Data, state: &AllowanceState, cal: &Calendar) -> String {
     let holder = explain::holder(data, state.network);
@@ -268,7 +353,7 @@ mod tests {
     use super::*;
     use crate::demo::Demo;
     use crate::time::Clock;
-    use netsnitch_protocol::{Allowance, Catalog, Counted, Period, Request, Response, Status};
+    use netsnitch_protocol::{Allowance, Catalog, Counted, Period, Status, Traffic};
 
     const START: UnixTime = 1_766_740_000;
 
@@ -325,7 +410,7 @@ mod tests {
                 first_weekday: jiff::civil::Weekday::Monday,
                 since: self.status.recording_since,
             };
-            self.watch.look(&self.data, &cal)
+            self.watch.look(&mut self.data, &cal)
         }
 
         fn add_app(&mut self, id: AppId, name: &str) {
@@ -490,5 +575,89 @@ mod tests {
         assert_eq!(notes.len(), 1);
         assert!(notes[0].text.contains("has stopped"));
         assert_eq!(notes[0].kind, Kind::Problem);
+    }
+    fn used(down: u64) -> Scoped {
+        Scoped {
+            internet: Traffic { down, up: 0 },
+            ..Scoped::default()
+        }
+    }
+
+    impl Stage {
+        /// What is told once the service has said what each app used in the
+        /// last hour, and what `app` used in the hours before.
+        fn usage(&mut self, seconds: i64, last: &[(AppId, u64)], before: &[u64]) -> Vec<Note> {
+            assert_eq!(self.notes(seconds), [], "nothing is known yet");
+            for _ in 0..2 {
+                let current = std::cell::Cell::new(false);
+                self.data.serve(|request| match request {
+                    Request::Totals { from, to, .. } => {
+                        assert_eq!(to - from, HOUR);
+                        // Earlier questions are still known as well.
+                        current.set(current.get() || (*from..*to).contains(&self.now));
+                        Response::Totals(last.iter().map(|(a, b)| (*a, used(*b))).collect())
+                    }
+                    Request::Series { edges, .. } => {
+                        assert_eq!(edges.len(), 14 * 24 + 1);
+                        let mut hours = vec![Scoped::default(); 14 * 24];
+                        for (hour, bytes) in hours.iter_mut().zip(before) {
+                            *hour = used(*bytes);
+                        }
+                        Response::Series(hours)
+                    }
+                    other => panic!("{other:?} was not expected"),
+                });
+                assert!(current.get(), "it asked about another hour");
+                let notes = self.look();
+                if !notes.is_empty() {
+                    return notes;
+                }
+            }
+            Vec::new()
+        }
+    }
+
+    const MB: u64 = 1 << 20;
+    const ONEDRIVE: AppId = 11;
+    const STEAM: AppId = 5;
+    const V2RAY: AppId = 1;
+
+    #[test]
+    fn usage_far_above_a_busy_hour_is_unusual() {
+        let mut stage = Stage::new();
+        for app in &mut stage.catalog.apps {
+            app.first_seen = START - 30 * DAY;
+        }
+        // Twice it was much more, which does not make that normal.
+        let before = [900 * MB, 700 * MB, 50 * MB, 40 * MB];
+        let little = [(ONEDRIVE, 499 * MB)];
+        assert_eq!(stage.usage(0, &little, &before), []);
+        let notes = stage.usage(900, &[(ONEDRIVE, 2048 * MB)], &before);
+        assert_eq!(notes.len(), 1);
+        assert_eq!(notes[0].title, "Unusual usage: Microsoft OneDrive");
+        let expected = "It used 2.00 GB within the last hour. A busy hour is normally 50.0 MB.";
+        assert_eq!(notes[0].text, expected);
+        assert_eq!(notes[0].opens, Opens::app(ONEDRIVE));
+        // Once a day is enough.
+        let much = [(ONEDRIVE, 4096 * MB)];
+        assert_eq!(stage.usage(3600, &much, &before), []);
+        assert_eq!(stage.usage(DAY, &much, &before).len(), 1);
+        // An app that often uses much is measured by that.
+        let often = [3000 * MB; 5];
+        let steam = [(STEAM, 9000 * MB)];
+        assert_eq!(stage.usage(900, &steam, &often), []);
+        let notes = stage.usage(900, &[(STEAM, 600 * MB)], &[]);
+        assert!(notes[0].text.ends_with("Normally it uses next to nothing."));
+    }
+
+    #[test]
+    fn a_new_app_gets_more_leeway_and_a_proxy_is_not_to_blame() {
+        let mut stage = Stage::new();
+        stage.after(0);
+        let first_day = [(ONEDRIVE, 1900 * MB)];
+        assert_eq!(stage.usage(900, &first_day, &[]), []);
+        let notes = stage.usage(900, &[(ONEDRIVE, 2100 * MB)], &[]);
+        assert_eq!(notes[0].text, "It used 2.05 GB within the last hour.");
+        assert_eq!(stage.usage(900, &[(V2RAY, 9000 * MB)], &[]), []);
     }
 }

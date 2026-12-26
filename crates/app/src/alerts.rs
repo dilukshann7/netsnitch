@@ -1,10 +1,10 @@
 //! What the bell or the tray has already told: apps seen online for the first
 //! time, and allowances that ran low or out. Remembered between runs.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 
-use netsnitch_protocol::{AllowanceState, NetworkId, UnixTime};
+use netsnitch_protocol::{AllowanceState, AppId, NetworkId, UnixTime};
 
 use crate::pages::allowances::CLOSE;
 
@@ -45,6 +45,8 @@ pub struct Seen {
     pub told: HashSet<Mark>,
     pub read: HashSet<Mark>,
     pub hidden: HashSet<Mark>,
+    /// When an app was last said to use unusually much.
+    pub unusual: HashMap<AppId, UnixTime>,
     /// `None` keeps it all in memory, for the demo.
     file: Option<PathBuf>,
 }
@@ -116,6 +118,9 @@ impl Seen {
                 out.push_str(&line);
             }
         }
+        for (app, time) in &self.unusual {
+            out.push_str(&format!("unusual {app} {time}\n"));
+        }
         out
     }
 
@@ -128,6 +133,11 @@ impl Seen {
         };
         for line in lines {
             let parts: Vec<_> = line.split(' ').collect();
+            if let ["unusual", app, time] = parts[..]
+                && let (Ok(app), Ok(time)) = (app.parse(), time.parse())
+            {
+                seen.unusual.insert(app, time);
+            }
             let [name, network, start, bytes, percent] = parts[..] else {
                 continue;
             };
@@ -203,6 +213,7 @@ mod tests {
             network: None,
             ..Mark::new(&state(0, 50, 0), 100)
         });
+        seen.unusual = [(3, 1_766_000_100), (9, 5)].into();
         assert_eq!(Seen::read(&seen.write()), seen);
         // What versions before this one left behind.
         assert_eq!(Seen::read("1766000000").apps, 1_766_000_000);

@@ -28,7 +28,7 @@ use windows::core::{HSTRING, PCWSTR, Result, w};
 use crate::alerts::Seen;
 use crate::data::{self, Data, Link};
 use crate::hidden::{self, Hidden, Message, Only, Opens};
-use crate::prefs::Prefs;
+use crate::prefs::{Kind, Prefs};
 use crate::time::{self, Clock};
 use crate::timeframe::Calendar;
 use crate::watch::{Note, Watch};
@@ -239,7 +239,7 @@ impl Tray {
             first_weekday: win::first_weekday(),
             now,
         };
-        let notes = self.watch.look(&self.data, &cal);
+        let notes = self.watch.look(&mut self.data, &cal);
         if self
             .quiet_until
             .is_some_and(|until| Instant::now() >= until)
@@ -249,7 +249,13 @@ impl Tray {
         if !notes.is_empty() && self.quiet_until.is_none() {
             // The window may have changed them since.
             let prefs = Prefs::load();
-            let wanted = notes.into_iter().filter(|note| prefs.wants(note.kind));
+            let minds = |note: &Note| {
+                let app = note.opens.app.filter(|_| note.kind == Kind::Unusual);
+                app.is_none_or(|app| prefs.minds(app))
+            };
+            let wanted = notes
+                .into_iter()
+                .filter(|note| prefs.wants(note.kind) && minds(note));
             self.waiting.extend(wanted);
         }
         self.show_next();
