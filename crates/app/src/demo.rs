@@ -9,14 +9,17 @@ use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::sync::{Arc, Mutex, PoisonError};
 
 use netsnitch_protocol::{
-    Access, ActiveNetwork, Allowance, AllowanceState, Analysis, AppId, AppInfo, BUCKET_SECS, Block,
-    Catalog, Connection, ConnectionState, Counted, LimiterState, MAX_BLOCKS, MIN_LIMIT, NetworkId,
-    NetworkInfo, NetworkKind, OnceUsed, Period, Protocol, ProxyInfo, RemoteUsage, Request,
-    Response, Rule, Scope, Scoped, Status, TICK_HISTORY, Target, Tick, Traffic, UnixTime,
+    Access, ActiveNetwork, Allowance, AllowanceState, Analysis, AppGroup, AppGroupId, AppId,
+    AppInfo, BUCKET_SECS, Block, Catalog, Connection, ConnectionState, Counted, LimiterState,
+    MAX_APP_GROUPS, MAX_BLOCKS, MAX_NAME, MAX_RULES, MIN_LIMIT, NetworkId, NetworkInfo,
+    NetworkKind, OnceUsed, Period, Protocol, ProxyInfo, RemoteUsage, Request, Response, Rule,
+    RuleKey, Schedule, Scope, Scoped, Status, Subject, TICK_HISTORY, Target, Tick, Traffic,
+    UnixTime,
 };
 
 use crate::data::Backend;
-use crate::policy::{Policy, Verdict, Way};
+use crate::policy::{Members, Policy, Verdict, Way, applying};
+use crate::schedule::{WEEKDAYS, moment};
 use crate::time::{Clock, seconds};
 use crate::timeframe::Calendar;
 use crate::{allowance, destinations};
@@ -65,6 +68,8 @@ const OPENVPN: AppId = 2;
 const WIFI: u32 = 1;
 const VPN: u32 = 2;
 const OFFICE: u32 = 3;
+const GAMES: AppGroupId = 1;
+const UPDATES: AppGroupId = 2;
 
 static APPS: [App; 16] = [
     app(
@@ -228,11 +233,26 @@ fn noise(a: u64, b: u64) -> f64 {
     (x ^ (x >> 31)) as f64 / u64::MAX as f64
 }
 
+#[derive(Default)]
+struct Groups {
+    list: Vec<AppGroup>,
+    /// The highest id there ever was, so that a new group never gets an old one.
+    last: AppGroupId,
+}
+
+/// The rules in effect at some moment, and who they are about.
+struct Law {
+    rules: Vec<(Target, Rule)>,
+    members: Members,
+}
+
 #[derive(Clone)]
 pub struct Demo {
     clock: Clock,
     zone: jiff::tz::TimeZone,
-    pub rules: Vec<(Target, Rule)>,
+    pub rules: Vec<(RuleKey, Rule)>,
+    /// Shared by all clones, as analyses have a connection of their own.
+    groups: Arc<Mutex<Groups>>,
     pub blocks: Vec<Block>,
     pub vpn_only: bool,
     pub allowances: Vec<(Option<NetworkId>, Allowance)>,
@@ -254,10 +274,6 @@ impl Demo {
     pub fn new(clock: Clock) -> Self {
         let now = clock.now();
         let (started, zone) = (seconds(&now), now.time_zone().clone());
-        let app = |id| Target {
-            app: Some(id),
-            network: None,
-        };
         let limit = |down: u64, up: Option<u64>| Rule {
             down_limit: Some(down * 1024),
             up_limit: up.map(|v| v * 1024),
@@ -267,14 +283,35 @@ impl Demo {
             access: Access::Blocked,
             ..Rule::default()
         };
-        let spotify_at_work = Target {
-            app: Some(4),
+        let always = |target| RuleKey {
+            target,
+            schedule: None,
+        };
+        let app = |id| always(Target::app(id));
+        let spotify_at_work = always(Target {
             network: Some(OFFICE),
+            ..Target::app(4)
+        });
+        let group = |id, days, from: u16, to: u16| RuleKey {
+            target: Target {
+                subject: Subject::Group(id),
+                network: None,
+            },
+            schedule: Some(Schedule {
+                days,
+                from: from * 60,
+                to: to * 60,
+            }),
         };
         let rules = vec![
             (app(5), limit(512, Some(128))),
             (app(13), block),
             (spotify_at_work, limit(256, None)),
+            (group(GAMES, WEEKDAYS, 9, 17), block),
+            (
+                group(UPDATES, Schedule::EVERY_DAY, 18, 23),
+                limit(1024, None),
+            ),
         ];
         let address = |ip: [u8; 4]| destinations::single(IpAddr::from(ip));
         let blocks = vec![
@@ -304,10 +341,11 @@ impl Demo {
             },
             already_used: 0,
         };
-        Self {
+        let demo = Self {
             clock,
             zone,
             rules,
+            groups: Arc::default(),
             blocks,
             vpn_only: false,
             allowances: vec![(Some(WIFI), monthly)],
@@ -319,6 +357,41 @@ impl Demo {
             lost: 0,
             detailed_since: started - 5 * 86_400,
             memo: Arc::default(),
+        };
+        let games = demo.add_group("Games", &[5, 8]);
+        let updates = demo.add_group("Updates", &[9, 10, 13]);
+        debug_assert_eq!((games, updates), (GAMES, UPDATES));
+        demo
+    }
+
+    fn lock_groups(&self) -> std::sync::MutexGuard<'_, Groups> {
+        self.groups.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    pub fn add_group(&self, name: &str, members: &[AppId]) -> AppGroupId {
+        let mut groups = self.lock_groups();
+        groups.last += 1;
+        let id = groups.last;
+        groups.list.push(AppGroup {
+            id,
+            name: name.into(),
+            members: members.to_vec(),
+        });
+        groups.list.sort_by_key(|g| g.name.to_lowercase());
+        id
+    }
+
+    /// Without any app groups and the rules for them.
+    pub fn clear_groups(&mut self) {
+        self.lock_groups().list.clear();
+        let own = |key: &RuleKey| matches!(key.target.subject, Subject::Group(_));
+        self.rules.retain(|(key, _)| !own(key));
+    }
+
+    fn law(&self, at: UnixTime) -> Law {
+        Law {
+            rules: applying(&self.rules, moment(&crate::time::local(at, &self.zone))),
+            members: Members::of(&self.catalog()),
         }
     }
 
@@ -459,9 +532,10 @@ impl Demo {
         }
     }
 
-    fn verdict(&self, index: usize, allowances: &[AllowanceState]) -> Verdict {
+    fn verdict(&self, index: usize, allowances: &[AllowanceState], law: &Law) -> Verdict {
         let policy = Policy {
-            rules: &self.rules,
+            rules: &law.rules,
+            members: &law.members,
             allowances,
             vpn_only: self.vpn_only,
         };
@@ -482,8 +556,9 @@ impl Demo {
     /// Every app's bytes in one second, with all rules in effect.
     fn live(&self, at: UnixTime, allowances: &[AllowanceState]) -> Vec<(AppId, Scoped)> {
         let mut raw: Vec<_> = (0..APPS.len()).map(|i| self.rate(i, at)).collect();
+        let law = self.law(at);
         let verdicts: Vec<_> = (0..APPS.len())
-            .map(|i| self.verdict(i, allowances))
+            .map(|i| self.verdict(i, allowances, &law))
             .collect();
         for (index, bytes) in raw.iter_mut().enumerate() {
             let open = match verdicts[index].blocked {
@@ -669,6 +744,7 @@ impl Demo {
             blocks: self.blocks.clone(),
             vpn_only: self.vpn_only,
             rules: self.rules.clone(),
+            groups: self.lock_groups().list.clone(),
         }
     }
 
@@ -678,9 +754,10 @@ impl Demo {
         let allowances = self.allowance_states();
         let rates = self.live(now, &allowances);
         let totals = self.totals(now - 3600, now);
+        let law = self.law(now);
         for (index, app) in APPS.iter().enumerate() {
             // A blocked app has no connections left.
-            if self.verdict(index, &allowances).blocked.is_some() {
+            if self.verdict(index, &allowances, &law).blocked.is_some() {
                 continue;
             }
             let rate = rates[index].1.any_route();
@@ -903,16 +980,36 @@ impl Backend for Demo {
                 by,
                 limit,
                 series,
-            } => Response::Analysis(self.analyze(edges, filter, *by, *limit, *series)),
-            Request::SetRule { target, rule } => {
-                let limits = [rule.down_limit, rule.up_limit];
-                if limits.iter().flatten().any(|l| *l < MIN_LIMIT) {
-                    return Err(io::Error::other("that limit is too low"));
+            } => {
+                if let Some(id) = filter.group {
+                    self.group(id)?;
                 }
-                self.rules.retain(|(own, _)| own != target);
+                Response::Analysis(self.analyze(edges, filter, *by, *limit, *series))
+            }
+            Request::SetRule {
+                key,
+                rule,
+                replaces,
+            } => {
                 if !rule.is_empty() {
-                    self.rules.push((*target, *rule));
+                    self.check(*key, *rule)?;
                 }
+                self.rules
+                    .retain(|(own, _)| own != key && Some(*own) != *replaces);
+                if !rule.is_empty() {
+                    self.rules.push((*key, *rule));
+                }
+                self.changed()
+            }
+            Request::SaveGroup { id, name, members } => {
+                let saved = self.save_group(*id, name, members)?;
+                self.changed();
+                Response::Group(saved)
+            }
+            Request::RemoveGroup(id) => {
+                self.lock_groups().list.retain(|g| g.id != *id);
+                let own = Subject::Group(*id);
+                self.rules.retain(|(key, _)| key.target.subject != own);
                 self.changed()
             }
             Request::AddBlock { destination, label } => {
@@ -951,6 +1048,86 @@ impl Backend for Demo {
 }
 
 impl Demo {
+    fn group(&self, id: AppGroupId) -> io::Result<AppGroup> {
+        let groups = self.lock_groups();
+        let group = groups.list.iter().find(|g| g.id == id);
+        group.cloned().ok_or_else(|| refused("no such app group"))
+    }
+
+    fn members(&self, id: AppGroupId) -> Vec<AppId> {
+        self.group(id).map_or_else(|_| Vec::new(), |g| g.members)
+    }
+
+    /// Whether the service would take this rule.
+    fn check(&self, key: RuleKey, rule: Rule) -> io::Result<()> {
+        if let Subject::Group(id) = key.target.subject {
+            self.group(id)?;
+        }
+        if key.schedule.is_some_and(|s| !s.is_valid()) {
+            return Err(refused("choose at least one day and times that exist"));
+        }
+        if key == RuleKey::default() && rule.access == Access::Allowed {
+            let text = "there is nothing broader that this could be an exception to";
+            return Err(refused(text));
+        }
+        let limits = [rule.down_limit, rule.up_limit];
+        if limits.iter().flatten().any(|l| *l < MIN_LIMIT) {
+            return Err(refused("that limit is too low"));
+        }
+        let known = self.rules.iter().any(|(own, _)| *own == key);
+        if self.rules.len() >= MAX_RULES && !known {
+            return Err(refused("there are too many rules already"));
+        }
+        Ok(())
+    }
+
+    fn save_group(
+        &self,
+        id: Option<AppGroupId>,
+        name: &str,
+        members: &[AppId],
+    ) -> io::Result<AppGroupId> {
+        if let Some(id) = id {
+            self.group(id)?;
+        }
+        let name = name.split_whitespace().collect::<Vec<_>>().join(" ");
+        if name.is_empty() {
+            return Err(refused("give the group a name"));
+        }
+        if name.chars().count() > MAX_NAME {
+            return Err(refused("that name is too long"));
+        }
+        let mut members = members.to_vec();
+        members.sort_unstable();
+        members.dedup();
+        if members
+            .iter()
+            .any(|app| !(1..=APPS.len() as AppId).contains(app))
+        {
+            return Err(refused("no such app"));
+        }
+        let mut groups = self.lock_groups();
+        let others = groups.list.iter().filter(|g| Some(g.id) != id);
+        if others
+            .clone()
+            .any(|g| g.name.to_lowercase() == name.to_lowercase())
+        {
+            return Err(refused(&format!("there already is a group called {name}")));
+        }
+        let Some(id) = id else {
+            if groups.list.len() >= MAX_APP_GROUPS {
+                return Err(refused("there are too many groups already"));
+            }
+            drop(groups);
+            return Ok(self.add_group(&name, &members));
+        };
+        if let Some(group) = groups.list.iter_mut().find(|g| g.id == id) {
+            (group.name, group.members) = (name, members);
+        }
+        groups.list.sort_by_key(|g| g.name.to_lowercase());
+        Ok(id)
+    }
+
     fn changed(&mut self) -> Response {
         self.revision += 1;
         Response::Done
@@ -964,13 +1141,20 @@ impl Demo {
         let slowed = |a: &AllowanceState| {
             a.is_used_up() && matches!(a.allowance.once_used, OnceUsed::Slow { .. })
         };
-        let limited = self.rules.iter().any(|(_, r)| r.has_limit());
+        let now = moment(&self.clock.now());
+        let limited = applying(&self.rules, now)
+            .iter()
+            .any(|(_, r)| r.has_limit());
         if limited || allowances.iter().any(slowed) {
             LimiterState::Running
         } else {
             LimiterState::Idle
         }
     }
+}
+
+fn refused(why: &str) -> io::Error {
+    io::Error::other(why.to_owned())
 }
 
 /// A service that was installed a moment ago and has seen nothing yet.
@@ -1082,7 +1266,9 @@ mod tests {
             Demo::new(Clock::Fixed(now))
         };
         let set = |demo: &mut Demo, target, rule| {
-            demo.request(&Request::SetRule { target, rule }).unwrap();
+            let schedule = None;
+            let request = crate::changes::set_rule(RuleKey { target, schedule }, rule);
+            demo.request(&request).unwrap();
         };
         let access = |access| Rule {
             access,
@@ -1097,11 +1283,7 @@ mod tests {
 
         set(&mut demo, Target::EVERYTHING, access(Access::Blocked));
         assert!(!online(&mut demo, None));
-        let spotify = Target {
-            app: Some(SPOTIFY),
-            network: None,
-        };
-        set(&mut demo, spotify, access(Access::Allowed));
+        set(&mut demo, Target::app(SPOTIFY), access(Access::Allowed));
         assert!(online(&mut demo, Some(SPOTIFY)));
         assert!(!online(&mut demo, Some(STEAM)));
 

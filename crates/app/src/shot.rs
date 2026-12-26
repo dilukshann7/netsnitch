@@ -10,7 +10,7 @@ use egui::{Pos2, Rect, Vec2, pos2, vec2};
 use egui_wgpu::{Renderer, RendererOptions, ScreenDescriptor};
 use netsnitch_protocol::{
     Access, Allowance, Counted, Dimension, Filter, OnceUsed, Period, Reach, Request, Response,
-    Rule, Target,
+    Rule, RuleKey, Schedule, Subject, Target,
 };
 
 use crate::app::{App, MIN_SIZE, Page};
@@ -198,21 +198,78 @@ fn rule_scenes(size: Vec2) -> Vec<Scene> {
         setup,
     };
     fn same(_: &mut Demo) {}
-    fn block_all(demo: &mut Demo) {
-        let blocked = Rule {
-            access: Access::Blocked,
-            ..Rule::default()
-        };
-        demo.rules.push((Target::EVERYTHING, blocked));
-        let spotify = Target {
-            app: Some(4),
+    fn always(target: Target) -> RuleKey {
+        RuleKey {
+            target,
+            schedule: None,
+        }
+    }
+    fn at_times(target: Target, days: u8, from: u16, to: u16) -> RuleKey {
+        RuleKey {
+            target,
+            schedule: Some(Schedule {
+                days,
+                from: from * 60,
+                to: to * 60,
+            }),
+        }
+    }
+    fn group(id: u32) -> Target {
+        Target {
+            subject: Subject::Group(id),
             network: None,
-        };
-        let allowed = Rule {
-            access: Access::Allowed,
+        }
+    }
+    fn access(access: Access) -> Rule {
+        Rule {
+            access,
             ..Rule::default()
+        }
+    }
+    fn down(kilobytes: u64) -> Rule {
+        Rule {
+            down_limit: Some(kilobytes * 1024),
+            ..Rule::default()
+        }
+    }
+    const WEEKEND: u8 = 0b110_0000;
+    fn block_all(demo: &mut Demo) {
+        let everything = always(Target::EVERYTHING);
+        demo.rules.push((everything, access(Access::Blocked)));
+        let spotify = always(Target::app(4));
+        demo.rules.push((spotify, access(Access::Allowed)));
+    }
+    /// Scheduled rules in all their states on a Saturday afternoon.
+    fn schedules(demo: &mut Demo) {
+        let steam = Target::app(5);
+        demo.rules
+            .push((at_times(steam, WEEKEND, 10, 20), down(5120)));
+        demo.rules
+            .push((at_times(steam, 0b1_0101, 22, 6), down(8192)));
+        let home = Target {
+            network: Some(1),
+            ..Target::EVERYTHING
         };
-        demo.rules.push((spotify, allowed));
+        demo.rules.push((at_times(home, 127, 12, 16), down(4096)));
+        demo.rules.push((always(group(2)), down(256)));
+        let night = at_times(Target::EVERYTHING, 0b1_1111, 23, 6);
+        demo.rules.push((night, access(Access::Blocked)));
+    }
+    fn blocked_by_schedule(demo: &mut Demo) {
+        let weekend = at_times(Target::EVERYTHING, WEEKEND, 9, 17);
+        demo.rules.push((weekend, access(Access::Blocked)));
+    }
+    /// Blocked, with some hours off that begin in a while.
+    fn hours_off(demo: &mut Demo) {
+        block_all(demo);
+        let evening = at_times(Target::EVERYTHING, 127, 17, 21);
+        demo.rules.push((evening, access(Access::Allowed)));
+    }
+    fn games_blocked(demo: &mut Demo) {
+        demo.rules
+            .push((at_times(group(1), WEEKEND, 9, 17), access(Access::Blocked)));
+        demo.rules.push((always(group(2)), down(256)));
+        demo.add_group("Work", &[3, 6, 7, 11, 12, 16]);
     }
     fn alone(demo: &mut Demo) {
         (demo.vpn_up, demo.proxy_up) = (false, false);
@@ -261,6 +318,7 @@ fn rule_scenes(size: Vec2) -> Vec<Scene> {
     }
     fn nothing(demo: &mut Demo) {
         demo.rules.clear();
+        demo.clear_groups();
         demo.blocks.clear();
         demo.allowances.clear();
     }
@@ -271,6 +329,7 @@ fn rule_scenes(size: Vec2) -> Vec<Scene> {
         a.page = Page::Apps;
         a.apps.open(5);
     };
+    let tall = vec2(1280.0, 1560.0);
     let small = |scene: Scene| Scene {
         size: MIN_SIZE,
         ..scene
@@ -286,7 +345,85 @@ fn rule_scenes(size: Vec2) -> Vec<Scene> {
         }),
         scene("dialog-rule", same, |a| {
             a.page = Page::Rules;
-            a.dialog = Some(Dialog::add_rule(Some(7), Some(3)));
+            let teams = Target {
+                network: Some(3),
+                ..Target::app(7)
+            };
+            a.dialog = Some(Dialog::add_rule(teams));
+        }),
+        Scene {
+            size: tall,
+            ..scene("rules-tall-schedules", schedules, rules)
+        },
+        Scene {
+            size: tall,
+            ..scene("rules-tall-groups", games_blocked, rules)
+        },
+        Scene {
+            size: tall,
+            ..scene("rules-tall-none", nothing, rules)
+        },
+        Scene {
+            size: vec2(MIN_SIZE.x, tall.y),
+            ..scene("rules-tall-narrow", schedules, rules)
+        },
+        scene("rules-blocked-by-schedule", blocked_by_schedule, rules),
+        scene("rules-hours-off", hours_off, rules),
+        small(scene("min-blocked-by-schedule", blocked_by_schedule, rules)),
+        scene("dialog-rule-times", same, |a| {
+            a.page = Page::Rules;
+            let key = at_times(group(1), 0b001_1111, 9, 17);
+            a.dialog = Some(Dialog::edit_rule(key, access(Access::Blocked)));
+        }),
+        scene("dialog-rule-choosing", same, |a| {
+            a.page = Page::Rules;
+            a.dialog = Some(Dialog::add_rule(Target::EVERYTHING).choosing());
+        }),
+        scene("dialog-rule-whole-pc", same, |a| {
+            a.page = Page::Rules;
+            let key = at_times(Target::EVERYTHING, 127, 17, 21);
+            a.dialog = Some(Dialog::edit_rule(key, access(Access::Allowed)));
+        }),
+        small(scene("min-dialog-rule-times", same, |a| {
+            a.page = Page::Rules;
+            let updates = Target {
+                network: Some(3),
+                ..group(2)
+            };
+            let rule = Rule {
+                down_limit: Some(1 << 20),
+                up_limit: Some(1 << 20),
+                access: Access::Blocked,
+            };
+            let key = at_times(updates, 0b101_0101, 22, 6);
+            a.dialog = Some(Dialog::edit_rule(key, rule));
+        })),
+        scene("dialog-group", same, |a| {
+            a.page = Page::Rules;
+            a.dialog = Some(Dialog::group(Some(2), "Updates", &[9, 10, 13]));
+        }),
+        small(scene("min-dialog-group-new", same, |a| {
+            a.page = Page::Rules;
+            a.dialog = Some(Dialog::group(None, "games", &[5]));
+        })),
+        scene("dialog-group-delete", same, |a| {
+            a.page = Page::Rules;
+            a.dialog = Some(Dialog::remove_group(1));
+        }),
+        scene("apps-grouped", games_blocked, steam),
+        scene("apps-scheduled", schedules, steam),
+        small(scene("min-apps-grouped", games_blocked, steam)),
+        Scene {
+            size: tall,
+            ..scene("networks-tall-schedules", schedules, networks)
+        },
+        scene("analytics-group", same, |a| {
+            let filter = Filter {
+                group: Some(2),
+                ..Filter::default()
+            };
+            a.page = Page::Analytics;
+            a.analytics.open(Timeframe::Week, filter);
         }),
         scene("dialog-allowance", same, |a| {
             a.page = Page::Rules;

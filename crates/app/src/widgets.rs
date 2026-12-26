@@ -313,6 +313,34 @@ pub fn dropdown<T: Copy + PartialEq>(
     picked
 }
 
+/// A white pill that opens a list of things to do. Returns the one picked.
+pub fn action_menu<T: Copy>(
+    ui: &mut Ui,
+    rect: Rect,
+    name: &str,
+    options: &[(T, &str)],
+) -> Option<T> {
+    let response = menu_button(ui, rect, name, name);
+    let mut picked = None;
+    Popup::menu(&response)
+        .width(rect.width().max(190.0))
+        .gap(6.0)
+        .frame(popup_frame(6))
+        .show(|ui| {
+            ui.spacing_mut().item_spacing.y = 2.0;
+            let list = egui::ScrollArea::vertical().max_height(300.0);
+            list.show(ui, |ui| {
+                for (value, label) in options {
+                    if menu_item(ui, label, false).clicked() {
+                        picked = Some(*value);
+                        ui.close();
+                    }
+                }
+            });
+        });
+    picked
+}
+
 /// The white pill of a [`dropdown`], for popups with other contents.
 pub fn menu_button(ui: &mut Ui, rect: Rect, name: &str, label: &str) -> Response {
     let response = ui.interact(rect, ui.scope_id().with(("dropdown", name)), Sense::click());
@@ -586,6 +614,13 @@ pub fn nothing(painter: &Painter, rect: Rect, icon: Icon, title: &str, body: &st
         theme::STRONG,
     );
     painter.galley(pos2(rect.center().x, y + 22.0), text, theme::SOFT);
+}
+
+/// Tells screen readers what is painted at `rect` as plain text.
+pub fn announce(ui: &Ui, rect: Rect, role: Role, text: &str) {
+    let id = ui.scope_id().with(("said", role, text));
+    let response = ui.interact(rect, id, Sense::hover());
+    response.widget_info(|| WidgetInfo::labeled(role, true, text));
 }
 
 /// A small rounded label.

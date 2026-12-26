@@ -4,6 +4,7 @@ pub mod apps;
 pub mod connections;
 pub mod dialogs;
 pub mod editor;
+pub mod groups;
 pub mod networks;
 pub mod onboarding;
 pub mod overview;

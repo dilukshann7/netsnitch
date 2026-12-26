@@ -18,6 +18,8 @@ pub enum Icon {
     Networks,
     Analytics,
     Rules,
+    Group,
+    Clock,
     Pc,
     Plus,
     Edit,
@@ -137,6 +139,21 @@ pub fn paint(painter: &Painter, rect: Rect, icon: Icon, color: Color32) {
                 (18.6, 8.4),
                 (8.8, 18.2),
             ]);
+        }
+        Icon::Group => {
+            square(3.8, 8.6, 15.4, 20.2, 3.0);
+            line(&[
+                (8.6, 5.4),
+                (10.2, 3.8),
+                (18.4, 3.8),
+                (20.2, 5.6),
+                (20.2, 13.8),
+                (18.6, 15.4),
+            ]);
+        }
+        Icon::Clock => {
+            ring(12.0, 12.0, 8.2);
+            line(&[(12.0, 7.2), (12.0, 12.2), (15.4, 14.2)]);
         }
         Icon::Trash => {
             line(&[(4.8, 7.2), (19.2, 7.2)]);

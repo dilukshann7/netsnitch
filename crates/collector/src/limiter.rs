@@ -22,7 +22,7 @@ use std::sync::{Arc, Condvar, Mutex, RwLock};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
-use netsnitch_protocol::{AppId, NetworkId, Protocol, Rule, Target};
+use netsnitch_protocol::{AppGroupId, AppId, NetworkId, Protocol, Rule, Subject, Target};
 use windows::Win32::Foundation::{HANDLE, HMODULE, INVALID_HANDLE_VALUE};
 use windows::Win32::System::LibraryLoader::{
     GetProcAddress, LOAD_WITH_ALTERED_SEARCH_PATH, LoadLibraryExW,
@@ -37,8 +37,11 @@ use crate::process::Processes;
 pub struct Plan {
     /// Only targets with a limit.
     pub limits: HashMap<Target, Limits>,
-    /// The apps among them by [`crate::process::Identity::key`].
+    /// The apps they are about, members of groups included, by
+    /// [`crate::process::Identity::key`].
     pub apps: HashMap<String, AppId>,
+    /// The groups with a limit that each of these apps is in.
+    pub groups: HashMap<AppId, Vec<AppGroupId>>,
     /// Network and whether it is a VPN, by adapter index.
     pub interfaces: HashMap<u32, (Option<NetworkId>, bool)>,
     /// The one local proxies send over.
@@ -92,14 +95,26 @@ impl Plan {
                 found.push((target, *limits));
             }
         };
-        if app.is_some() {
-            look(Target { app, network: None });
+        let mut look_for = |subject: Subject| {
+            look(Target {
+                subject,
+                network: None,
+            });
             if network.is_some() {
-                look(Target { app, network });
+                look(Target { subject, network });
+            }
+        };
+        if let Some(app) = app {
+            look_for(Subject::App(app));
+            for group in self.groups.get(&app).into_iter().flatten() {
+                look_for(Subject::Group(*group));
             }
         }
         if network.is_some() && path != Route::Proxy {
-            look(Target { app: None, network });
+            look(Target {
+                subject: Subject::Everything,
+                network,
+            });
         }
         if !inner {
             look(Target::EVERYTHING);
@@ -991,7 +1006,7 @@ mod tests {
     }
 
     const APP: Target = Target {
-        app: Some(7),
+        subject: Subject::App(7),
         network: None,
     };
 
@@ -1005,7 +1020,7 @@ mod tests {
     /// Wi-Fi is adapter 3 and network 1, the VPN adapter 4 and network 2.
     fn plan() -> Plan {
         let network = |id| Target {
-            app: None,
+            subject: Subject::Everything,
             network: Some(id),
         };
         Plan {
@@ -1016,14 +1031,23 @@ mod tests {
                 (APP, limits(1000, 500)),
                 (
                     Target {
-                        app: Some(7),
                         network: Some(1),
+                        ..APP
                     },
                     limits(600, 60),
+                ),
+                (
+                    Target {
+                        subject: Subject::Group(3),
+                        network: None,
+                    },
+                    limits(2000, 200),
                 ),
             ]
             .into(),
             apps: HashMap::new(),
+            // Apps 7 and 9 share a limit.
+            groups: [(7, vec![3]), (9, vec![3])].into(),
             interfaces: [
                 (3, (Some(1), false)),
                 (4, (Some(2), true)),
@@ -1045,12 +1069,16 @@ mod tests {
             rates.sort();
             rates
         };
-        assert_eq!(downs(Some(7), Route::Adapter(3)), [600, 1000, 8000, 9000]);
+        assert_eq!(
+            downs(Some(7), Route::Adapter(3)),
+            [600, 1000, 2000, 8000, 9000]
+        );
         assert_eq!(downs(Some(8), Route::Adapter(3)), [8000, 9000]);
+        assert_eq!(downs(Some(9), Route::Adapter(3)), [2000, 8000, 9000]);
         assert_eq!(downs(None, Route::Adapter(5)), [9000]);
         // The VPN client sends it again over Wi-Fi, and that is what counts.
-        assert_eq!(downs(Some(7), Route::Adapter(4)), [1000, 7000]);
-        assert_eq!(downs(Some(7), Route::Proxy), [600, 1000]);
+        assert_eq!(downs(Some(7), Route::Adapter(4)), [1000, 2000, 7000]);
+        assert_eq!(downs(Some(7), Route::Proxy), [600, 1000, 2000]);
         assert_eq!(downs(Some(8), Route::Proxy), [0u64; 0]);
     }
 

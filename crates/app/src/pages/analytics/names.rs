@@ -283,6 +283,10 @@ pub fn parts(cx: &Cx<'_>, filter: &Filter) -> Vec<(String, Remove)> {
         let words = words.map_or("", |(_, w)| w).to_owned();
         out.push((words, |f| f.reach = Reach::Internet));
     }
+    if let Some(group) = filter.group {
+        let name = format!("Group {}", cx.data.group_name(group));
+        out.push((name, |f| f.group = None));
+    }
     if let Some(app) = filter.app {
         out.push((cx.data.app_name(app).to_owned(), |f| f.app = None));
     }

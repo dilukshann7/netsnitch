@@ -11,6 +11,9 @@ use netsnitch_protocol::{BUCKET_SECS, UnixTime};
 pub enum Clock {
     System,
     Fixed(Zoned),
+    /// Moved by hand, to see time pass in tests.
+    #[cfg(test)]
+    Hand(std::sync::Arc<std::sync::Mutex<Zoned>>),
 }
 
 impl Clock {
@@ -18,6 +21,8 @@ impl Clock {
         match self {
             Self::System => Zoned::now(),
             Self::Fixed(at) => at.clone(),
+            #[cfg(test)]
+            Self::Hand(at) => at.lock().unwrap().clone(),
         }
     }
 }

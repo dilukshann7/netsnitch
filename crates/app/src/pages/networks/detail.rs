@@ -6,7 +6,7 @@ use std::sync::Arc;
 
 use egui::{Align2, Color32, CursorIcon, Rect, ScrollArea, Sense, Ui, pos2, vec2};
 use netsnitch_protocol::{
-    Access, AppId, Dimension, Filter, Group, Key, NetworkId, Reach, Request, Rule, Target,
+    Access, AppId, Dimension, Filter, Group, Key, NetworkId, Reach, Request, Rule, Subject, Target,
 };
 
 use super::{Pick, State, badge, kind};
@@ -392,7 +392,7 @@ fn app_row(
         Pick::Proxy(_) => None,
     };
     let target = Target {
-        app: Some(app),
+        subject: Subject::App(app),
         network,
     };
     let middle = row.center().y;
@@ -416,7 +416,7 @@ fn app_row(
     };
     let label = format!("Limit or block {name}{place}");
     if widgets::icon_button(ui, button, Icon::Gauge, &label, Look::Bare).clicked() {
-        cx.actions.push(Action::AddRule(Some(app), network));
+        cx.actions.push(Action::AddRule(target));
     }
     let at = pos2(button.left() - 10.0, middle);
     let used = format::bytes(group.total.total());
@@ -431,7 +431,7 @@ fn app_row(
     };
     let at = pos2(x, middle - 1.0);
     theme::fit(ui.painter(), at, Align2::LEFT_BOTTOM, &name, face, room);
-    let rule = cx.data.rule(target);
+    let rule = cx.data.current(target);
     if rule.is_empty() {
         let share = group.total.total() as f32 / whole as f32;
         let track = Rect::from_min_size(pos2(x, middle + 8.0), vec2(room.min(180.0), 4.0));
@@ -561,17 +561,14 @@ fn rule(ui: &mut Ui, flow: &mut Flow, pick: Pick, state: &mut State, cx: &mut Cx
     let (target, title, about) = match pick {
         Pick::Network(id) => (
             Target {
-                app: None,
+                subject: Subject::Everything,
                 network: Some(id),
             },
             "Rule for this network",
             "No app reaches the internet over it. The local network keeps working.",
         ),
         Pick::Proxy(app) => (
-            Target {
-                app: Some(app),
-                network: None,
-            },
+            Target::app(app),
             "Rule for this proxy",
             "Every app that goes online through it loses its connection.",
         ),
@@ -590,12 +587,14 @@ fn rule(ui: &mut Ui, flow: &mut Flow, pick: Pick, state: &mut State, cx: &mut Cx
         let text = format!("{name} is not connected. These settings take effect when it is.");
         editor::remark(ui, flow, &text, editor::CALM, theme::INK);
     }
+    editor::takeover(ui, flow, target, cx);
     let saved = cx.data.rule(target);
     let blocked = saved.access == Access::Blocked;
-    let can = target
-        .app
-        .and_then(|a| cx.data.app(a))
-        .is_none_or(|a| a.can_block);
+    let app = match pick {
+        Pick::Network(_) => None,
+        Pick::Proxy(app) => cx.data.app(app),
+    };
+    let can = app.is_none_or(|a| a.can_block);
     let label = match pick {
         Pick::Network(_) => "Block internet on this network".to_owned(),
         Pick::Proxy(_) => format!("Block {name}"),
@@ -635,8 +634,7 @@ fn rule(ui: &mut Ui, flow: &mut Flow, pick: Pick, state: &mut State, cx: &mut Cx
     }
     if let Some(access) = change {
         let rule = Rule { access, ..saved };
-        cx.actions
-            .push(Action::Change(Request::SetRule { target, rule }));
+        cx.actions.push(editor::change_rule(target, rule));
     }
     Limits::edit(&mut state.limits, ui, flow, target, cx);
     let text = match pick {
@@ -644,6 +642,8 @@ fn rule(ui: &mut Ui, flow: &mut Flow, pick: Pick, state: &mut State, cx: &mut Cx
         Pick::Proxy(_) => "Shared by every app that goes online through it.",
     };
     flow.words(ui, text, theme::SMALL, 50.0);
+    flow.y += 8.0;
+    editor::scheduled(ui, flow, target, cx);
 }
 
 enum Value {

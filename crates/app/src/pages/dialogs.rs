@@ -1,29 +1,38 @@
-//! The dialogs for rules, data allowances and blocked destinations. Any page
-//! can open them, so there is one way to edit each of these.
+//! The dialogs for rules, app groups, data allowances and blocked
+//! destinations. Any page can open them, so there is one way to edit each.
+
+mod group;
+mod times;
 
 use egui::{
     Align2, Color32, CursorIcon, Id, Modal, Popup, PopupCloseBehavior, Rect, ScrollArea, Sense, Ui,
     pos2, vec2,
 };
 use netsnitch_protocol::{
-    Access, Allowance, AppId, Counted, Destination, MAX_BLOCKS, NetworkId, NetworkKind, OnceUsed,
-    Period, Protocol, Request, Rule, Target,
+    Access, Allowance, AppGroupId, AppId, Counted, Destination, MAX_BLOCKS, MAX_RULES, NetworkId,
+    NetworkKind, OnceUsed, Period, Protocol, Request, Rule, RuleKey, Subject, Target,
 };
 
 use super::analytics::names::network_icon;
 use super::editor::{self, Flow, Limit};
+use super::groups;
 use crate::app::Cx;
 use crate::format::{self, SizeUnit};
 use crate::icons::{self, Icon};
 use crate::theme::{self, Face, Weight};
 use crate::timeframe::Calendar;
 use crate::widgets::{self, Look};
-use crate::{allowance, destinations, time};
+use crate::{allowance, changes, destinations, explain, time};
+use group::GroupForm;
+use times::Times;
 
 pub enum Form {
     Rule(RuleForm),
     Allowance(AllowanceForm),
     Block(BlockForm),
+    Group(GroupForm),
+    /// Deletes a group that has rules.
+    RemoveGroup(AppGroupId),
 }
 
 pub struct Dialog {
@@ -50,14 +59,41 @@ impl Dialog {
     }
 
     /// A new rule, starting from what is already known about it.
-    pub fn add_rule(app: Option<AppId>, network: Option<NetworkId>) -> Self {
-        let mut form = RuleForm::new(Target { app, network }, Rule::default());
-        form.adding = true;
+    pub fn add_rule(target: Target) -> Self {
+        let schedule = None;
+        let mut form = RuleForm::new(RuleKey { target, schedule }, Rule::default());
+        form.old = None;
         Self::new(Form::Rule(form))
     }
 
-    pub fn edit_rule(target: Target, rule: Rule) -> Self {
-        Self::new(Form::Rule(RuleForm::new(target, rule)))
+    /// The same for certain times.
+    pub fn add_times(target: Target) -> Self {
+        let mut dialog = Self::add_rule(target);
+        if let Form::Rule(form) = &mut dialog.form {
+            form.times.scheduled = true;
+        }
+        dialog
+    }
+
+    /// With the list of apps and groups open, for screenshots.
+    pub fn choosing(mut self) -> Self {
+        if let Form::Rule(form) = &mut self.form {
+            form.picker = true;
+        }
+        self
+    }
+
+    pub fn edit_rule(key: RuleKey, rule: Rule) -> Self {
+        Self::new(Form::Rule(RuleForm::new(key, rule)))
+    }
+
+    /// `id` is the group to edit, or `None` for a new one.
+    pub fn group(id: Option<AppGroupId>, name: &str, members: &[AppId]) -> Self {
+        Self::new(Form::Group(GroupForm::new(id, name, members)))
+    }
+
+    pub fn remove_group(id: AppGroupId) -> Self {
+        Self::new(Form::RemoveGroup(id))
     }
 
     /// `known` is the allowance to edit, or `None` for a new one.
@@ -76,11 +112,14 @@ impl Dialog {
 
     pub fn show(&mut self, ctx: &egui::Context, cx: &mut Cx<'_>) -> Step {
         let title = match &self.form {
-            Form::Rule(form) if form.adding => "Add rule",
+            Form::Rule(form) if form.old.is_none() => "Add rule",
             Form::Rule(_) => "Edit rule",
             Form::Allowance(form) if form.known => "Edit data allowance",
             Form::Allowance(_) => "Add data allowance",
             Form::Block(_) => "Block an address or port",
+            Form::Group(form) if form.id.is_some() => "Edit app group",
+            Form::Group(_) => "New app group",
+            Form::RemoveGroup(_) => "Delete app group",
         };
         let mut step = Step::Stay;
         let shade = Color32::from_rgba_unmultiplied(4, 34, 46, 120);
@@ -111,15 +150,45 @@ impl Dialog {
                 step = Step::Close;
             }
             flow.y += 10.0;
-            let ready = match &mut self.form {
-                Form::Rule(form) => form.show(ui, &mut flow, cx),
-                Form::Allowance(form) => form.show(ui, &mut flow, cx),
-                Form::Block(form) => form.show(ui, &mut flow, cx),
-            };
+
+            // What does not fit into the window scrolls between the title and
+            // the buttons. Heights are those of the last frame, as for cards.
+            let sizes = Id::unique("dialog-sizes");
+            let known = ui.data(|d| d.get_temp::<[f32; 2]>(sizes));
+            let [body, foot] = known.unwrap_or([400.0, 64.0]);
+            let head = flow.y - origin.y;
+            let room = ctx.content_rect().height() - 2.0 * 12.0 - head - foot;
+            let top = pos2(origin.x, flow.y);
+            let place = Rect::from_min_size(top, vec2(WIDTH, body.min(room).max(60.0)));
+            let (ready, used) = widgets::inside(ui, place, "dialog-body", |ui| {
+                let list = ScrollArea::vertical().auto_shrink(false);
+                let shown = list.show(ui, |ui| {
+                    let start = ui.cursor().min;
+                    let mut flow = Flow { y: start.y, ..flow };
+                    let ready = match &mut self.form {
+                        Form::Rule(form) => form.show(ui, &mut flow, cx),
+                        Form::Allowance(form) => form.show(ui, &mut flow, cx),
+                        Form::Block(form) => form.show(ui, &mut flow, cx),
+                        Form::Group(form) => form.show(ui, &mut flow, cx),
+                        Form::RemoveGroup(id) => remove_group(ui, &mut flow, *id, cx),
+                    };
+                    let used = flow.y - start.y;
+                    // Text fields move the cursor, so say outright what was used.
+                    let size = vec2(WIDTH - 8.0, used);
+                    ui.expand_to_include_rect(Rect::from_min_size(start, size));
+                    (ready, used)
+                });
+                shown.inner
+            });
+            flow.y = place.bottom();
             if let Some(sent) = self.buttons(ui, &mut flow, ready) {
                 step = sent;
             }
-            // Text fields move the cursor, so say outright what was used.
+            let now = [used, flow.y + 20.0 - place.bottom()];
+            if known != Some(now) {
+                ui.data_mut(|d| d.insert_temp(sizes, now));
+                ctx.request_repaint();
+            }
             let size = vec2(WIDTH, flow.y + 20.0 - origin.y);
             ui.expand_to_include_rect(Rect::from_min_size(origin, size));
         });
@@ -156,14 +225,20 @@ impl Dialog {
         let row = flow.take(36.0);
         let mut out = None;
         let waiting = self.waiting.is_some();
-        let verb = match self.form {
+        let verb = match &self.form {
             Form::Block(_) => "Block",
+            Form::RemoveGroup(_) => "Delete",
+            Form::Rule(form) => form.verb,
             _ => "Save",
         };
         let label = if waiting { "Saving…" } else { verb };
+        let look = match self.form {
+            Form::RemoveGroup(_) => Look::Danger,
+            _ => Look::Teal,
+        };
         let save = Rect::from_min_size(row.right_top() - vec2(96.0, 0.0), vec2(96.0, 36.0));
         let enabled = ready.is_ok() && !waiting;
-        if widgets::button(ui, save, label, None, Look::Teal, enabled).clicked()
+        if widgets::button(ui, save, label, None, look, enabled).clicked()
             && let Ok(request) = ready
         {
             out = Some(Step::Send(request));
@@ -235,26 +310,62 @@ pub fn network_menu(
     widgets::dropdown(ui, rect, name, current, &options)
 }
 
+/// Says what goes when a group is deleted.
+fn remove_group(
+    ui: &Ui,
+    flow: &mut Flow,
+    id: AppGroupId,
+    cx: &Cx<'_>,
+) -> Result<Request, Option<String>> {
+    let rules = explain::group_rules(cx.data, id).len();
+    let rules = match rules {
+        0 => "It has no rules.".into(),
+        1 => "Its rule is deleted with it.".into(),
+        n => format!("Its {n} rules are deleted with it."),
+    };
+    let name = cx.data.group_name(id);
+    let text = format!("Delete the group {name}? {rules} The apps in it stay as they are.");
+    flow.words(ui, &text, theme::BODY, 0.0);
+    flow.y += 4.0;
+    Ok(Request::RemoveGroup(id))
+}
+
 pub struct RuleForm {
-    adding: bool,
+    /// The rule being edited, or `None` for a new one.
+    old: Option<RuleKey>,
     target: Target,
+    times: Times,
     down: Limit,
     up: Limit,
     access: Access,
     picker: bool,
     search: String,
+    /// What the button that saves is called.
+    verb: &'static str,
+}
+
+/// One line of the list to choose from.
+struct Choice {
+    subject: Subject,
+    name: String,
+    /// A program's file, for its icon.
+    path: String,
+    /// How many apps are in a group.
+    apps: usize,
 }
 
 impl RuleForm {
-    fn new(target: Target, rule: Rule) -> Self {
+    fn new(key: RuleKey, rule: Rule) -> Self {
         Self {
-            adding: false,
-            target,
+            old: Some(key),
+            target: key.target,
+            times: Times::new(key.schedule),
             down: Limit::from(rule.down_limit),
             up: Limit::from(rule.up_limit),
             access: rule.access,
             picker: false,
             search: String::new(),
+            verb: "Save",
         }
     }
 
@@ -274,107 +385,210 @@ impl RuleForm {
         flow: &mut Flow,
         cx: &mut Cx<'_>,
     ) -> Result<Request, Option<String>> {
-        let everything = !self.adding && self.target == Target::EVERYTHING;
+        let place = labelled(ui, flow, "App or group");
+        let mut changed = self.picker(ui, place, cx);
+        let place = labelled(ui, flow, "Network");
+        let choices = network_choices(cx, "Any network");
+        let network = &mut self.target.network;
+        changed |= network_menu(ui, place, "Rule network", network, &choices);
+        if changed && self.old.is_none() && !self.times.scheduled {
+            self.load(cx);
+        }
+        let everything = self.target == Target::EVERYTHING;
         if everything {
-            flow.words(ui, "For everything on this PC together.", theme::SMALL, 0.0);
-        } else {
-            let place = labelled(ui, flow, "App");
-            let mut changed = self.app_picker(ui, place, cx);
-            let place = labelled(ui, flow, "Network");
-            let choices = network_choices(cx, "Any network");
-            changed |= network_menu(
-                ui,
-                place,
-                "Rule network",
-                &mut self.target.network,
-                &choices,
-            );
-            if changed && self.adding {
-                self.load(cx);
-            }
+            let text = "This covers everything on this PC together.";
+            flow.words(ui, text, theme::SMALL, 140.0);
         }
-        let app = self.target.app.and_then(|id| cx.data.app(id));
-        let can = app.is_none_or(|a| a.can_block);
-        if !can {
-            self.access = Access::Unset;
-        }
-
+        self.times.show(ui, flow, cx.first_weekday);
         flow.y += 6.0;
         self.down.row(ui, flow, "Limit download");
         self.up.row(ui, flow, "Limit upload");
         flow.y += 4.0;
-        let place = labelled(ui, flow, "Internet access");
-        let mut options = vec![(Access::Unset, "Normal"), (Access::Blocked, "Block")];
-        if !everything {
-            options.push((Access::Allowed, "Always allow"));
+        self.access(ui, flow, cx);
+        self.remarks(ui, flow, cx);
+
+        let key = RuleKey {
+            target: self.target,
+            schedule: self.times.read().map_err(Some)?,
+        };
+        let rule = Rule {
+            down_limit: self.down.parse().map_err(Some)?,
+            up_limit: self.up.parse().map_err(Some)?,
+            access: self.access,
+        };
+        self.request(ui, flow, key, rule, cx)
+    }
+
+    fn access(&mut self, ui: &mut Ui, flow: &mut Flow, cx: &Cx<'_>) {
+        let everything = self.target == Target::EVERYTHING;
+        let app = match self.target.subject {
+            Subject::App(id) => cx.data.app(id),
+            _ => None,
+        };
+        let can = app.is_none_or(|a| a.can_block);
+        // There is nothing broader that "everything" could be an exception to,
+        // except its own rule for all the time.
+        let exception = !everything || self.times.scheduled;
+        if !can || !exception && self.access == Access::Allowed {
+            self.access = Access::Unset;
         }
-        if can {
-            widgets::tabs(ui, place, &mut self.access, &options);
-        } else {
+        let place = labelled(ui, flow, "Internet access");
+        if !can {
             let at = place.left_center();
             let text = "Shared with other Windows services, so only limits work.";
+            let room = place.width();
             theme::fit(
                 ui.painter(),
                 at,
                 Align2::LEFT_CENTER,
                 text,
                 theme::SMALL,
-                place.width(),
+                room,
             );
+            return;
         }
-        let one_app = self.target.app.is_some();
-        let about = match (self.access, one_app) {
-            _ if !can => "",
-            (Access::Unset, true) => "Follows the rules for its network and the whole PC.",
-            (Access::Unset, false) => "Follows the rules for single apps and the whole PC.",
-            (Access::Blocked, true) => {
+        let mut options = vec![(Access::Unset, "Normal"), (Access::Blocked, "Block")];
+        if exception {
+            let label = if everything { "Allow" } else { "Always allow" };
+            options.push((Access::Allowed, label));
+        }
+        widgets::tabs(ui, place, &mut self.access, &options);
+        let about = match (self.access, self.target.subject) {
+            (Access::Unset, _) if everything => "Follows its rule for all the time.",
+            (Access::Unset, Subject::App(_)) => {
+                "Follows the rules for its groups, its network and the whole PC."
+            }
+            (Access::Unset, Subject::Group(_)) => {
+                "Follows the rules for the network and the whole PC."
+            }
+            (Access::Unset, _) => "Follows the rules for single apps and the whole PC.",
+            (Access::Blocked, _) if everything => {
+                "No app reaches the internet. The local network keeps working."
+            }
+            (Access::Blocked, Subject::App(_)) => {
                 "Nothing it sends or receives gets through, not even on the local network."
             }
-            (Access::Blocked, false) => {
+            (Access::Blocked, Subject::Group(_)) => {
+                "Nothing its apps send or receive gets through, not even on the local network."
+            }
+            (Access::Blocked, _) => {
                 "No app reaches the internet here. The local network keeps working."
             }
-            (Access::Allowed, true) => {
-                "Gets through even while its network or the whole PC is blocked."
+            (Access::Allowed, _) if everything => "Lifts \"Block all internet\" at these times.",
+            (Access::Allowed, Subject::App(_)) => {
+                "Gets through even while its groups, its network or the whole PC are blocked."
             }
-            (Access::Allowed, false) => "Works even while the whole PC is blocked.",
+            (Access::Allowed, Subject::Group(_)) => {
+                "Its apps get through even while the network or the whole PC is blocked."
+            }
+            (Access::Allowed, _) => "Works even while the whole PC is blocked.",
         };
         flow.words(ui, about, theme::SMALL, 140.0);
+    }
+
+    /// What is special about the chosen target.
+    fn remarks(&self, ui: &Ui, flow: &mut Flow, cx: &Cx<'_>) {
+        let mut remarks = Vec::new();
+        if let Subject::Group(id) = self.target.subject {
+            let members = cx.data.group(id).map_or(&[][..], |g| &g.members);
+            match members.len() {
+                0 => remarks.push("No app is in this group, so the rule does nothing yet.".into()),
+                n if n > 1 && (self.down.on || self.up.on) => {
+                    remarks.push(format!("Its {n} apps share the limit."));
+                }
+                _ => {}
+            }
+            let known = members.iter().filter_map(|m| cx.data.app(*m));
+            let fixed: Vec<_> = known.filter(|a| !a.can_block).collect();
+            match &fixed[..] {
+                _ if self.access == Access::Unset => {}
+                [] => {}
+                all if all.len() == members.len() => {
+                    remarks.push("None of its apps can be blocked on their own.".into());
+                }
+                [one] => {
+                    remarks.push(format!("{} cannot be blocked and is left out.", one.name));
+                }
+                [one, others @ ..] => remarks.push(format!(
+                    "{} and {} more cannot be blocked and are left out.",
+                    one.name,
+                    others.len()
+                )),
+            }
+        }
         let network = self.target.network;
         if network.is_some_and(|n| cx.data.active(n).is_none()) {
-            flow.y += 8.0;
             let text = "This network is not connected. The rule takes effect when it is.";
-            editor::remark(ui, flow, text, editor::CALM, theme::INK);
+            remarks.push(text.into());
         }
-        let known = !cx.data.rule(self.target).is_empty();
-        if self.adding && known {
+        if !remarks.is_empty() {
             flow.y += 8.0;
-            let text = "There already is a rule for this. Saving changes it.";
-            editor::remark(ui, flow, text, editor::CALM, theme::INK);
+            editor::remark(ui, flow, &remarks.join(" "), editor::CALM, theme::INK);
         }
+    }
 
-        let rule = Rule {
-            down_limit: self.down.parse().map_err(Some)?,
-            up_limit: self.up.parse().map_err(Some)?,
-            access: self.access,
-        };
-        if self.adding && self.target == Target::EVERYTHING {
-            // Not a mistake yet, so nothing is said in red.
-            return Err(None);
+    /// What saving does, once everything typed makes sense.
+    fn request(
+        &mut self,
+        ui: &Ui,
+        flow: &mut Flow,
+        key: RuleKey,
+        rule: Rule,
+        cx: &Cx<'_>,
+    ) -> Result<Request, Option<String>> {
+        self.verb = "Save";
+        let taken = cx.data.saved(key);
+        let here = self.old.unwrap_or(key);
+        if rule.is_empty() {
+            if cx.data.saved(here).is_empty() {
+                return Err(None);
+            }
+            self.verb = "Remove";
+            return Ok(changes::set_rule(here, rule));
         }
-        if rule.is_empty() && !known || rule == cx.data.rule(self.target) {
-            return Err(None);
+        if here == key {
+            // New, or edited where it is.
+            if taken == rule {
+                return Err(None);
+            }
+            if self.old.is_none() && !taken.is_empty() {
+                let text = if key.schedule.is_some() {
+                    self.verb = "Replace";
+                    "There already is a rule for these times. This replaces it."
+                } else {
+                    "There already is a rule for this. Saving changes it."
+                };
+                flow.y += 8.0;
+                editor::remark(ui, flow, text, editor::CAREFUL, theme::WARN);
+            }
+            if taken.is_empty() && cx.data.catalog.rules.len() >= MAX_RULES {
+                let text = format!("There are {MAX_RULES} rules, which is the most");
+                return Err(Some(text));
+            }
+            return Ok(changes::set_rule(key, rule));
+        }
+        if !taken.is_empty() {
+            self.verb = "Replace";
+            let what = explain::effects(taken, key.target == Target::EVERYTHING);
+            let name = explain::key(cx.data, &key, &cx.calendar());
+            let name = explain::lower(&name);
+            let text = format!("There already is a rule for {name} ({what}). This replaces it.");
+            flow.y += 8.0;
+            editor::remark(ui, flow, &text, editor::CAREFUL, theme::WARN);
         }
         Ok(Request::SetRule {
-            target: self.target,
+            key,
             rule,
+            replaces: Some(here),
         })
     }
 
-    /// A button with the chosen app, and a searchable list to change it.
-    fn app_picker(&mut self, ui: &mut Ui, rect: Rect, cx: &mut Cx<'_>) -> bool {
-        let label = match self.target.app {
-            Some(app) => cx.data.app_name(app).to_owned(),
-            None => "Any app".into(),
+    /// A button with the chosen app or group, and a searchable list of them.
+    fn picker(&mut self, ui: &mut Ui, rect: Rect, cx: &mut Cx<'_>) -> bool {
+        let label = match self.target.subject {
+            Subject::Everything => "Any app".into(),
+            Subject::App(app) => cx.data.app_name(app).to_owned(),
+            Subject::Group(group) => format!("Group: {}", cx.data.group_name(group)),
         };
         let response = widgets::menu_button(ui, rect, "Rule app", &label);
         if response.clicked() {
@@ -390,80 +604,112 @@ impl RuleForm {
             .width(rect.width())
             .frame(widgets::popup_frame(8))
             .show(|ui| {
+                const ROW: f32 = 34.0;
                 let width = rect.width() - 16.0;
                 let (place, _) = ui.allocate_exact_size(vec2(width, 36.0), Sense::hover());
-                let hint = "Search apps";
+                let hint = "Search apps and groups";
                 let icon = Some(Icon::Search);
                 widgets::field(ui, place, "Search for an app", &mut self.search, icon, hint);
-                let needle = self.search.trim().to_lowercase();
-                let mut apps: Vec<_> = cx
-                    .data
-                    .catalog
-                    .apps
-                    .iter()
-                    .filter(|a| {
-                        a.name.to_lowercase().contains(&needle)
-                            || a.path.to_lowercase().contains(&needle)
-                    })
-                    .map(|a| (a.name.to_lowercase(), a.id, a.name.clone(), a.path.clone()))
-                    .collect();
-                apps.sort();
-                let any = needle.is_empty();
-                let rows = apps.len() + usize::from(any);
+                let choices = self.choices(cx);
                 ui.spacing_mut().item_spacing.y = 0.0;
-                ScrollArea::vertical()
-                    .max_height(240.0)
-                    .show_rows(ui, 34.0, rows, |ui, range| {
-                        for i in range {
-                            let (row, response) =
-                                ui.allocate_exact_size(vec2(width, 34.0), Sense::click());
-                            let app = if any { i.checked_sub(1) } else { Some(i) };
-                            let name = app.map_or("Any app", |i| &apps[i].2);
-                            response.widget_info(|| {
-                                let name = format!("Choose {name}");
-                                egui::WidgetInfo::labeled(egui::Role::MenuItemRadio, true, name)
-                            });
-                            if response.hovered() {
-                                let fill = Color32::from_rgb(0xec, 0xf3, 0xf5);
-                                ui.painter().rect_filled(row, 9, fill);
-                            }
-                            let at = row.left_center() + vec2(18.0, 0.0);
-                            let icon = Rect::from_center_size(at, vec2(20.0, 20.0));
-                            match app {
-                                Some(i) => {
-                                    cx.icons.paint(ui.painter(), icon, &apps[i].3, name);
-                                }
-                                None => icons::paint(ui.painter(), icon, Icon::Apps, theme::TEAL),
-                            }
-                            let at = pos2(icon.right() + 10.0, row.center().y);
-                            let room = row.right() - at.x - 8.0;
-                            theme::fit(
-                                ui.painter(),
-                                at,
-                                Align2::LEFT_CENTER,
-                                name,
-                                theme::BODY,
-                                room,
-                            );
-                            if response.on_hover_cursor(CursorIcon::PointingHand).clicked() {
-                                picked = Some(app.map(|i| apps[i].1));
-                            }
+                let list = ScrollArea::vertical().max_height(240.0);
+                list.show_rows(ui, ROW, choices.len(), |ui, range| {
+                    for choice in &choices[range] {
+                        let size = vec2(width, ROW);
+                        let (row, response) = ui.allocate_exact_size(size, Sense::click());
+                        choice_row(ui, row, &response, choice, cx);
+                        if response.on_hover_cursor(CursorIcon::PointingHand).clicked() {
+                            picked = Some(choice.subject);
                         }
-                    });
-                if rows == 0 {
-                    let (row, _) = ui.allocate_exact_size(vec2(width, 34.0), Sense::hover());
-                    let text = "No app matches your search";
+                    }
+                });
+                if choices.is_empty() {
+                    let (row, _) = ui.allocate_exact_size(vec2(width, ROW), Sense::hover());
+                    let text = "Nothing matches your search";
                     let at = row.left_center() + vec2(8.0, 0.0);
                     theme::text(ui.painter(), at, Align2::LEFT_CENTER, text, theme::SMALL);
                 }
             });
         self.picker = open && picked.is_none();
-        let changed = picked.is_some_and(|p| p != self.target.app);
-        if let Some(app) = picked {
-            self.target.app = app;
+        let changed = picked.is_some_and(|p| p != self.target.subject);
+        if let Some(subject) = picked {
+            self.target.subject = subject;
         }
         changed
     }
+
+    /// Groups before apps, both by name.
+    fn choices(&self, cx: &Cx<'_>) -> Vec<Choice> {
+        let needle = self.search.trim().to_lowercase();
+        let fits = |text: &str| text.to_lowercase().contains(&needle);
+        let mut out = Vec::new();
+        if needle.is_empty() {
+            out.push(Choice {
+                subject: Subject::Everything,
+                name: "Any app".into(),
+                path: String::new(),
+                apps: 0,
+            });
+        }
+        let groups = cx.data.catalog.groups.iter().filter(|g| fits(&g.name));
+        let mut groups: Vec<_> = groups.collect();
+        groups.sort_by_key(|g| g.name.to_lowercase());
+        out.extend(groups.into_iter().map(|g| Choice {
+            subject: Subject::Group(g.id),
+            name: g.name.clone(),
+            path: String::new(),
+            apps: g.members.len(),
+        }));
+        let apps = cx.data.catalog.apps.iter();
+        let mut apps: Vec<_> = apps.filter(|a| fits(&a.name) || fits(&a.path)).collect();
+        apps.sort_by_cached_key(|a| (a.name.to_lowercase(), a.id));
+        out.extend(apps.into_iter().map(|a| Choice {
+            subject: Subject::App(a.id),
+            name: a.name.clone(),
+            path: a.path.clone(),
+            apps: 0,
+        }));
+        out
+    }
+}
+
+fn choice_row(ui: &Ui, row: Rect, response: &egui::Response, choice: &Choice, cx: &mut Cx<'_>) {
+    let group = matches!(choice.subject, Subject::Group(_));
+    response.widget_info(|| {
+        let kind = if group { "group " } else { "" };
+        let name = format!("Choose {kind}{}", choice.name);
+        egui::WidgetInfo::labeled(egui::Role::MenuItemRadio, true, name)
+    });
+    if response.hovered() || response.has_focus() {
+        let fill = Color32::from_rgb(0xec, 0xf3, 0xf5);
+        ui.painter().rect_filled(row, 9, fill);
+    }
+    let icon = Rect::from_center_size(row.left_center() + vec2(18.0, 0.0), vec2(20.0, 20.0));
+    match choice.subject {
+        Subject::Everything => icons::paint(ui.painter(), icon, Icon::Apps, theme::TEAL),
+        Subject::Group(_) => groups::icon(ui, icon),
+        Subject::App(_) => cx
+            .icons
+            .paint(ui.painter(), icon, &choice.path, &choice.name),
+    }
+    let mut right = row.right() - 8.0;
+    if group {
+        let text = format!("Group, {}", explain::apps(choice.apps));
+        let at = pos2(right, row.center().y);
+        let face = theme::SMALL;
+        right = theme::text(ui.painter(), at, Align2::RIGHT_CENTER, &text, face).left() - 10.0;
+    }
+    let at = pos2(icon.right() + 10.0, row.center().y);
+    let room = right - at.x;
+    let name = &choice.name;
+    theme::fit(
+        ui.painter(),
+        at,
+        Align2::LEFT_CENTER,
+        name,
+        theme::BODY,
+        room,
+    );
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]

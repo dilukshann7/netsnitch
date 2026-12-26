@@ -7,7 +7,7 @@ use std::path::Path;
 use netsnitch_protocol::*;
 use rusqlite::{Connection, OptionalExtension, Result, Row, params};
 
-const SCHEMA_VERSION: i64 = 3;
+const SCHEMA_VERSION: i64 = 4;
 /// The database as it was before it was converted from an older version.
 pub const BACKUP: &str = "netsnitch-before-update.db";
 const SCHEMA: &str = "
@@ -36,11 +36,20 @@ CREATE TABLE detail (
     PRIMARY KEY (bucket, app, network, scope, ip, service)) WITHOUT ROWID;
 INSERT INTO meta VALUES ('compacted_to', 0);
 ";
-/// App and network 0 mean any. An empty `ip`, protocol 0 and port 0 do too.
+/// App, app group and network 0 mean any, and no days mean all the time.
 const RULE_TABLES: &str = "
 CREATE TABLE rules (
-    app INTEGER NOT NULL, network INTEGER NOT NULL, down INTEGER, up INTEGER,
-    access INTEGER NOT NULL, PRIMARY KEY (app, network)) WITHOUT ROWID;
+    app INTEGER NOT NULL, app_group INTEGER NOT NULL, network INTEGER NOT NULL,
+    days INTEGER NOT NULL, from_minute INTEGER NOT NULL, to_minute INTEGER NOT NULL,
+    down INTEGER, up INTEGER, access INTEGER NOT NULL,
+    PRIMARY KEY (app, app_group, network, days, from_minute, to_minute)) WITHOUT ROWID;
+CREATE TABLE app_groups (id INTEGER PRIMARY KEY, name TEXT NOT NULL UNIQUE);
+CREATE TABLE app_group_members (
+    app_group INTEGER NOT NULL, app INTEGER NOT NULL,
+    PRIMARY KEY (app_group, app)) WITHOUT ROWID;
+";
+/// An empty `ip`, protocol 0 and port 0 mean any, and network 0 the whole PC.
+const LIMIT_TABLES: &str = "
 CREATE TABLE blocks (
     ip BLOB NOT NULL, prefix INTEGER NOT NULL, protocol INTEGER NOT NULL, port INTEGER NOT NULL,
     label TEXT NOT NULL, added INTEGER NOT NULL,
@@ -52,11 +61,12 @@ CREATE TABLE allowances (
     already_used INTEGER NOT NULL, already_used_from INTEGER NOT NULL);
 INSERT INTO meta VALUES ('vpn_only', 0);
 ";
+/// Version 3 had no groups and no schedules.
+const RULES_FROM_VERSION_3: &str =
+    "INSERT INTO rules SELECT app, 0, network, 0, 0, 0, down, up, access FROM old_rules";
 /// Until version 2 there was one rule per app, which could be blocked or not.
-const FROM_VERSION_2: &str = "
-INSERT INTO rules SELECT app, 0, down, up, blocked FROM app_rules;
-DROP TABLE app_rules;
-";
+const RULES_FROM_VERSION_2: &str =
+    "INSERT INTO rules SELECT app, 0, 0, 0, 0, 0, down, up, blocked FROM old_rules";
 /// Version 1 had no ports, and no network per address. The network is filled in
 /// where the app only used one at the time.
 const FROM_VERSION_1: &str = "
@@ -133,6 +143,7 @@ impl Store {
             let tx = db.transaction()?;
             tx.execute_batch(SCHEMA)?;
             tx.execute_batch(DETAIL_TABLE)?;
+            tx.execute_batch(LIMIT_TABLES)?;
             tx.execute_batch(RULE_TABLES)?;
             tx.execute("INSERT INTO meta VALUES ('recording_since', ?1)", [now])?;
             tx.pragma_update(None, "user_version", SCHEMA_VERSION)?;
@@ -143,9 +154,16 @@ impl Store {
                 tx.execute_batch(DETAIL_TABLE)?;
                 tx.execute_batch(FROM_VERSION_1)?;
             }
-            tx.execute_batch("ALTER TABLE rules RENAME TO app_rules")?;
+            if version <= 2 {
+                tx.execute_batch(LIMIT_TABLES)?;
+            }
+            tx.execute_batch("ALTER TABLE rules RENAME TO old_rules")?;
             tx.execute_batch(RULE_TABLES)?;
-            tx.execute_batch(FROM_VERSION_2)?;
+            tx.execute_batch(match version {
+                3 => RULES_FROM_VERSION_3,
+                _ => RULES_FROM_VERSION_2,
+            })?;
+            tx.execute_batch("DROP TABLE old_rules")?;
             tx.pragma_update(None, "user_version", SCHEMA_VERSION)?;
             tx.commit()?;
         } else if version != SCHEMA_VERSION {
@@ -269,21 +287,37 @@ impl Store {
         })
     }
 
-    pub fn rules(&self) -> Result<HashMap<Target, Rule>> {
-        let mut query = self
-            .db
-            .prepare("SELECT app, network, down, up, access FROM rules")?;
+    pub fn rules(&self) -> Result<HashMap<RuleKey, Rule>> {
+        let mut query = self.db.prepare(
+            "SELECT app, app_group, network, days, from_minute, to_minute, down, up, access
+             FROM rules",
+        )?;
         let rows = query.query_map([], |row| {
-            let any = |id: u32| (id != 0).then_some(id);
+            let subject = match (row.get(0)?, row.get(1)?) {
+                (0, 0) => Subject::Everything,
+                (0, group) => Subject::Group(group),
+                (app, _) => Subject::App(app),
+            };
+            let network: NetworkId = row.get(2)?;
+            let schedule = Schedule {
+                days: row.get(3)?,
+                from: row.get(4)?,
+                to: row.get(5)?,
+            };
+            let limit =
+                |at| Ok::<_, rusqlite::Error>(row.get::<_, Option<i64>>(at)?.map(|v| v as u64));
             Ok((
-                Target {
-                    app: any(row.get(0)?),
-                    network: any(row.get(1)?),
+                RuleKey {
+                    target: Target {
+                        subject,
+                        network: (network != 0).then_some(network),
+                    },
+                    schedule: (schedule.days != 0).then_some(schedule),
                 },
                 Rule {
-                    down_limit: row.get::<_, Option<i64>>(2)?.map(|v| v as u64),
-                    up_limit: row.get::<_, Option<i64>>(3)?.map(|v| v as u64),
-                    access: match row.get(4)? {
+                    down_limit: limit(6)?,
+                    up_limit: limit(7)?,
+                    access: match row.get(8)? {
                         1 => Access::Blocked,
                         2 => Access::Allowed,
                         _ => Access::Unset,
@@ -294,31 +328,83 @@ impl Store {
         rows.collect()
     }
 
-    pub fn save_rule(&self, target: Target, rule: Rule) -> Result<()> {
-        let (app, network) = (target.app.unwrap_or(0), target.network.unwrap_or(0));
-        if rule.is_empty() {
-            self.db.execute(
-                "DELETE FROM rules WHERE app = ?1 AND network = ?2",
-                [app, network],
+    /// Saves the rule, or removes it if it is empty, and removes `replaces`.
+    pub fn save_rule(&mut self, key: RuleKey, rule: Rule, replaces: Option<RuleKey>) -> Result<()> {
+        let tx = self.db.transaction()?;
+        for old in replaces.into_iter().chain([key]) {
+            tx.execute(
+                "DELETE FROM rules WHERE app = ?1 AND app_group = ?2 AND network = ?3
+                 AND days = ?4 AND from_minute = ?5 AND to_minute = ?6",
+                rule_key(&old),
             )?;
-            return Ok(());
         }
-        let access = match rule.access {
-            Access::Unset => 0,
-            Access::Blocked => 1,
-            Access::Allowed => 2,
-        };
-        self.db.execute(
-            "INSERT OR REPLACE INTO rules VALUES (?1, ?2, ?3, ?4, ?5)",
-            params![
-                app,
-                network,
-                rule.down_limit.map(signed),
-                rule.up_limit.map(signed),
-                access
-            ],
+        if !rule.is_empty() {
+            let (app, group, network, days, from, to) = rule_key(&key);
+            let access = match rule.access {
+                Access::Unset => 0,
+                Access::Blocked => 1,
+                Access::Allowed => 2,
+            };
+            let (down, up) = (rule.down_limit.map(signed), rule.up_limit.map(signed));
+            tx.execute(
+                "INSERT INTO rules VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
+                params![app, group, network, days, from, to, down, up, access],
+            )?;
+        }
+        tx.commit()
+    }
+
+    /// By name.
+    pub fn groups(&self) -> Result<Vec<AppGroup>> {
+        let mut query = self.db.prepare("SELECT id, name FROM app_groups")?;
+        let rows = query.query_map([], |row| Ok((row.get(0)?, row.get(1)?)))?;
+        let mut members = self
+            .db
+            .prepare("SELECT app FROM app_group_members WHERE app_group = ?1 ORDER BY app")?;
+        let mut groups = Vec::new();
+        for row in rows {
+            let (id, name): (AppGroupId, String) = row?;
+            let members = members.query_map([id], |row| row.get(0))?;
+            groups.push(AppGroup {
+                id,
+                name,
+                members: members.collect::<Result<_>>()?,
+            });
+        }
+        groups.sort_by_key(|group| group.name.to_lowercase());
+        Ok(groups)
+    }
+
+    pub fn save_group(
+        &mut self,
+        id: Option<AppGroupId>,
+        name: &str,
+        members: &[AppId],
+    ) -> Result<AppGroupId> {
+        let tx = self.db.transaction()?;
+        let id = tx.query_row(
+            "INSERT INTO app_groups VALUES (?1, ?2)
+             ON CONFLICT (id) DO UPDATE SET name = ?2 RETURNING id",
+            params![id, name],
+            |row| row.get(0),
         )?;
-        Ok(())
+        tx.execute("DELETE FROM app_group_members WHERE app_group = ?1", [id])?;
+        for app in members {
+            tx.execute(
+                "INSERT OR IGNORE INTO app_group_members VALUES (?1, ?2)",
+                [id, *app],
+            )?;
+        }
+        tx.commit()?;
+        Ok(id)
+    }
+
+    pub fn remove_group(&mut self, id: AppGroupId) -> Result<()> {
+        let tx = self.db.transaction()?;
+        tx.execute("DELETE FROM rules WHERE app_group = ?1", [id])?;
+        tx.execute("DELETE FROM app_group_members WHERE app_group = ?1", [id])?;
+        tx.execute("DELETE FROM app_groups WHERE id = ?1", [id])?;
+        tx.commit()
     }
 
     /// Oldest first.
@@ -678,6 +764,17 @@ impl Store {
     }
 }
 
+fn rule_key(key: &RuleKey) -> (AppId, AppGroupId, NetworkId, u8, u16, u16) {
+    let (app, group) = match key.target.subject {
+        Subject::Everything => (0, 0),
+        Subject::Group(group) => (0, group),
+        Subject::App(app) => (app, 0),
+    };
+    let network = key.target.network.unwrap_or(0);
+    let (days, from, to) = key.schedule.map_or((0, 0, 0), |s| (s.days, s.from, s.to));
+    (app, group, network, days, from, to)
+}
+
 fn destination_key(destination: &Destination) -> (Vec<u8>, u8, u8, u16) {
     let protocol = match destination.protocol {
         None => 0,
@@ -991,9 +1088,9 @@ mod tests {
             .unwrap();
         let rules = store.rules().unwrap();
         let of = |app| {
-            rules[&Target {
-                app: Some(app),
-                network: None,
+            rules[&RuleKey {
+                target: Target::app(app),
+                schedule: None,
             }]
         };
         assert_eq!(
@@ -1024,7 +1121,7 @@ mod tests {
 
     #[test]
     fn app_ids_and_rules_are_stable() {
-        let store = store();
+        let mut store = store();
         let first = store
             .save_app("k", r"C:\v1\a.exe", "A", None, false, 5)
             .unwrap();
@@ -1043,23 +1140,119 @@ mod tests {
             access: Access::Allowed,
             ..Default::default()
         };
-        let app = Target {
-            app: Some(first.id),
-            network: None,
+        let always = |target| RuleKey {
+            target,
+            schedule: None,
         };
-        let here = Target {
+        let app = always(Target::app(first.id));
+        let here = always(Target {
             network: Some(3),
+            ..app.target
+        });
+        let nights = RuleKey {
+            schedule: Some(Schedule {
+                days: 3,
+                from: 1320,
+                to: 360,
+            }),
             ..app
         };
-        store.save_rule(app, rule).unwrap();
-        store.save_rule(here, allowed).unwrap();
-        store.save_rule(Target::EVERYTHING, rule).unwrap();
-        let expected = [(app, rule), (here, allowed), (Target::EVERYTHING, rule)].into();
-        assert_eq!(store.rules().unwrap(), expected);
-        for target in [app, here, Target::EVERYTHING] {
-            store.save_rule(target, Rule::default()).unwrap();
+        let group = always(Target {
+            subject: Subject::Group(first.id),
+            network: None,
+        });
+        let everything = always(Target::EVERYTHING);
+        store.save_rule(app, rule, None).unwrap();
+        for key in [here, nights, group] {
+            store.save_rule(key, allowed, None).unwrap();
+        }
+        store.save_rule(everything, rule, None).unwrap();
+        let expected = [
+            (app, rule),
+            (here, allowed),
+            (nights, allowed),
+            (group, allowed),
+            (everything, rule),
+        ];
+        assert_eq!(store.rules().unwrap(), expected.into());
+        // Moving a rule leaves nothing behind.
+        store.save_rule(here, rule, Some(nights)).unwrap();
+        let rules = store.rules().unwrap();
+        assert_eq!((rules.len(), rules[&here]), (4, rule));
+        for key in [app, here, group, everything] {
+            store.save_rule(key, Rule::default(), None).unwrap();
         }
         assert!(store.rules().unwrap().is_empty());
+    }
+
+    #[test]
+    fn groups_take_their_rules_with_them() {
+        let mut store = store();
+        let games = store.save_group(None, "Games", &[3, 1, 3]).unwrap();
+        let work = store.save_group(None, "browsers", &[]).unwrap();
+        assert_eq!(store.save_group(Some(games), "Play", &[2]).unwrap(), games);
+        let found = store.groups().unwrap();
+        let found: Vec<_> = found
+            .iter()
+            .map(|g| (g.id, &*g.name, &*g.members))
+            .collect();
+        assert_eq!(
+            found,
+            [(work, "browsers", &[][..]), (games, "Play", &[2][..])]
+        );
+        for group in [games, work] {
+            let subject = Subject::Group(group);
+            let target = Target {
+                subject,
+                network: None,
+            };
+            let key = RuleKey {
+                target,
+                schedule: None,
+            };
+            let rule = Rule {
+                access: Access::Blocked,
+                ..Default::default()
+            };
+            store.save_rule(key, rule, None).unwrap();
+        }
+        store.remove_group(games).unwrap();
+        assert_eq!(store.groups().unwrap().len(), 1);
+        assert_eq!(store.rules().unwrap().len(), 1);
+    }
+
+    #[test]
+    fn version_3_rules_are_carried_over() {
+        let db = Connection::open_in_memory().unwrap();
+        db.execute_batch(SCHEMA).unwrap();
+        db.execute_batch(DETAIL_TABLE).unwrap();
+        db.execute_batch(LIMIT_TABLES).unwrap();
+        db.execute_batch(
+            "CREATE TABLE rules (
+                 app INTEGER NOT NULL, network INTEGER NOT NULL, down INTEGER, up INTEGER,
+                 access INTEGER NOT NULL, PRIMARY KEY (app, network)) WITHOUT ROWID;
+             INSERT INTO rules VALUES (0, 0, 9000, NULL, 0), (4, 2, NULL, NULL, 2);
+             INSERT INTO blocks VALUES (x'', 0, 0, 25, 'mail', 5);
+             UPDATE meta SET value = 1 WHERE key = 'vpn_only';
+             INSERT INTO meta VALUES ('recording_since', 777);
+             PRAGMA user_version = 3;",
+        )
+        .unwrap();
+        db.set_prepared_statement_cache_capacity(16);
+        let store = Store::prepare(db, 5000).unwrap();
+        let rules = store.rules().unwrap();
+        let of = |subject, network| {
+            let target = Target { subject, network };
+            rules[&RuleKey {
+                target,
+                schedule: None,
+            }]
+        };
+        assert_eq!(rules.len(), 2);
+        assert_eq!(of(Subject::Everything, None).down_limit, Some(9000));
+        assert_eq!(of(Subject::App(4), Some(2)).access, Access::Allowed);
+        assert_eq!(store.blocks().unwrap().len(), 1);
+        assert!(store.vpn_only().unwrap() && store.groups().unwrap().is_empty());
     }
 
     #[test]

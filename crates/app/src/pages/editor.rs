@@ -1,12 +1,15 @@
 //! Pieces for settings that several pages and dialogs share.
 
-use egui::{Align2, Color32, Pos2, Rect, Ui, pos2, vec2};
-use netsnitch_protocol::{MIN_LIMIT, Request, Rule, Target};
+use egui::{Align2, Color32, CursorIcon, Pos2, Rect, Sense, Ui, pos2, vec2};
+use netsnitch_protocol::{MIN_LIMIT, Rule, RuleKey, Target};
 
 use crate::app::{Action, Cx};
+use crate::explain::{self, Tone};
 use crate::format::{self, SpeedUnit};
+use crate::icons::{self, Icon};
 use crate::theme::{self, Face, Weight};
 use crate::widgets::{self, Look};
+use crate::{changes, schedule};
 
 /// Lays things out from top to bottom.
 pub struct Flow {
@@ -167,7 +170,7 @@ impl Limit {
     }
 }
 
-/// The two speed limits of one target, typed but not saved yet.
+/// The two speed limits of one target at all times, typed but not saved yet.
 pub struct Limits {
     target: Target,
     /// The saved rule this started from. A newer one replaces what was typed.
@@ -220,8 +223,7 @@ impl Limits {
         if widgets::button(ui, save, label, None, Look::Teal, ready).clicked()
             && let Some(rule) = rule
         {
-            cx.actions
-                .push(Action::Change(Request::SetRule { target, rule }));
+            cx.actions.push(change_rule(target, rule));
         }
         let undo = Rect::from_min_size(save.right_top() + vec2(8.0, 0.0), vec2(82.0, 32.0));
         if widgets::button(ui, undo, "Cancel", None, Look::Bare, true).clicked() {
@@ -235,11 +237,95 @@ impl Limits {
     }
 }
 
+/// Puts a target's rule for all the time in place.
+pub fn change_rule(target: Target, rule: Rule) -> Action {
+    let schedule = None;
+    Action::change(changes::set_rule(RuleKey { target, schedule }, rule))
+}
+
+/// Says which scheduled rule stands in for what is edited here, if one does.
+pub fn takeover(ui: &Ui, flow: &mut Flow, target: Target, cx: &Cx<'_>) {
+    if let Some((tone, text)) = explain::takeover(cx.data, target, &cx.calendar()) {
+        let (fill, ink) = colors(tone);
+        remark(ui, flow, &text, fill, ink);
+    }
+}
+
+/// Background and text of a [`remark`].
+pub fn colors(tone: Tone) -> (Color32, Color32) {
+    match tone {
+        Tone::Blocked => (ALARM, theme::BAD),
+        Tone::Slowed => (CAREFUL, theme::WARN),
+        Tone::Allowed => (CALM, theme::INK),
+    }
+}
+
+/// A target's rules for certain times, each leading to its editor, and a way
+/// to add one.
+pub fn scheduled(ui: &mut Ui, flow: &mut Flow, target: Target, cx: &mut Cx<'_>) {
+    let everything = target == Target::EVERYTHING;
+    for (times, rule) in cx.data.scheduled(target) {
+        let row = flow.take(46.0);
+        let key = RuleKey {
+            target,
+            schedule: Some(times),
+        };
+        let id = ui.scope_id().with(("scheduled", key));
+        let response = ui.interact(row.shrink2(vec2(0.0, 2.0)), id, Sense::click());
+        response.widget_info(|| {
+            let name = explain::key(cx.data, &key, &cx.calendar());
+            egui::WidgetInfo::labeled(egui::Role::Button, true, format!("Open rule for {name}"))
+        });
+        let lit = ui.ctx().animate_bool(response.id, response.hovered());
+        widgets::tile(ui.painter(), response.rect, 12.0, lit);
+        widgets::focus_ring(ui.painter(), response.rect, 12.0, &response);
+        let icon = pos2(row.left() + 20.0, row.center().y);
+        let icon = Rect::from_center_size(icon, vec2(17.0, 17.0));
+        let (active, state) = explain::times(times, &cx.now);
+        let ink = if active { theme::TEAL } else { theme::SOFT };
+        icons::paint(ui.painter(), icon, Icon::Clock, ink);
+        let x = icon.right() + 12.0;
+        let room = row.right() - 12.0 - x;
+        let title = schedule::short(times, cx.first_weekday);
+        let at = pos2(x, row.center().y - 1.0);
+        theme::fit(
+            ui.painter(),
+            at,
+            Align2::LEFT_BOTTOM,
+            &title,
+            theme::STRONG,
+            room,
+        );
+        let what = format::sentence(&explain::effects(rule, everything));
+        let text = format!("{what}. {state}");
+        let at = pos2(x, row.center().y + 1.0);
+        theme::fit(
+            ui.painter(),
+            at,
+            Align2::LEFT_TOP,
+            &text,
+            theme::SMALL,
+            room,
+        );
+        if response.on_hover_cursor(CursorIcon::PointingHand).clicked() {
+            cx.actions.push(Action::EditRule(key));
+        }
+    }
+    let label = "Add rule for certain times";
+    let row = flow.take(36.0);
+    let width = widgets::button_width(ui, label, Some(Icon::Clock));
+    let button = Rect::from_min_size(row.min + vec2(0.0, 2.0), vec2(width, 32.0));
+    if widgets::button(ui, button, label, Some(Icon::Clock), Look::White, true).clicked() {
+        cx.actions.push(Action::AddTimes(target));
+    }
+}
+
 /// A tinted box with a remark in it.
-pub fn remark(ui: &Ui, flow: &mut Flow, text: &str, fill: Color32, ink: Color32) {
+pub fn remark(ui: &Ui, flow: &mut Flow, words: &str, fill: Color32, ink: Color32) {
     let face = Face::new(12.5, Weight::Medium, ink);
-    let text = theme::paragraph(ui.painter(), text, face, flow.width - 24.0, 6);
+    let text = theme::paragraph(ui.painter(), words, face, flow.width - 24.0, 6);
     let rect = flow.take(text.size().y + 16.0);
+    widgets::announce(ui, rect, egui::Role::Note, words);
     ui.painter().rect_filled(rect, 11, fill);
     ui.painter().galley(rect.min + vec2(12.0, 8.0), text, ink);
     flow.y += 8.0;

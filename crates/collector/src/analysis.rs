@@ -17,6 +17,8 @@ pub struct Query<'a> {
     pub by: Dimension,
     pub limit: usize,
     pub series: usize,
+    /// Members of the group that the filter asks for.
+    pub members: Option<&'a [AppId]>,
     pub carriers: &'a HashSet<AppId>,
     pub recording_since: UnixTime,
     pub now: UnixTime,
@@ -72,7 +74,7 @@ pub fn analyze(db: &Connection, query: &Query) -> Result<Analysis> {
     let mut tallies: HashMap<RawKey, Tally> = HashMap::new();
     let mut total = vec![Traffic::ZERO; intervals];
 
-    let (sql, values) = rows_query(&edges, filter, detail);
+    let (sql, values) = rows_query(&edges, filter, query.members, detail);
     let mut rows = db.prepare_cached(&sql)?;
     let mut rows = rows.query(params_from_iter(values))?;
     while let Some(row) = rows.next()? {
@@ -222,7 +224,12 @@ fn carriage(
     Ok(carriage)
 }
 
-fn rows_query(edges: &[UnixTime], filter: &Filter, detail: bool) -> (String, Vec<Value>) {
+fn rows_query(
+    edges: &[UnixTime],
+    filter: &Filter,
+    members: Option<&[AppId]>,
+    detail: bool,
+) -> (String, Vec<Value>) {
     let mut values: Vec<Value> = vec![
         edges.first().copied().unwrap_or(0).into(),
         edges.last().copied().unwrap_or(0).into(),
@@ -261,6 +268,10 @@ fn rows_query(edges: &[UnixTime], filter: &Filter, detail: bool) -> (String, Vec
     }
     if let Some(service) = filter.service {
         only("service", service_code(Some(service)).into());
+    }
+    if let Some(members) = members {
+        let ids: Vec<String> = members.iter().map(AppId::to_string).collect();
+        sql += &format!(" AND app IN ({})", ids.join(", "));
     }
     sql += " ORDER BY bucket";
     (sql, values)
@@ -426,12 +437,23 @@ mod tests {
         }
 
         fn ask(&self, edges: &[UnixTime], filter: Filter, by: Dimension) -> Analysis {
+            self.ask_group(edges, filter, None, by)
+        }
+
+        fn ask_group(
+            &self,
+            edges: &[UnixTime],
+            filter: Filter,
+            members: Option<&[AppId]>,
+            by: Dimension,
+        ) -> Analysis {
             let query = Query {
                 edges,
                 filter: &filter,
                 by,
                 limit: 100,
                 series: 100,
+                members,
                 carriers: &self.carriers,
                 recording_since: 0,
                 now: NOW,
@@ -502,6 +524,18 @@ mod tests {
             down(&found),
             [(Key::Address("203.0.113.9".parse().unwrap()), 100)]
         );
+    }
+
+    #[test]
+    fn a_group_is_the_sum_of_its_members() {
+        let fixture = Fixture::new(3600);
+        let ask = |members: &[AppId]| {
+            let members = Some(members);
+            down(&fixture.ask_group(&ALL, Filter::default(), members, Dimension::App))
+        };
+        let both = [(Key::App(GAME), 1080), (Key::App(PROXY), 100)];
+        assert_eq!(ask(&[PROXY, GAME]), both);
+        assert!(ask(&[]).is_empty());
     }
 
     #[test]
@@ -640,6 +674,7 @@ mod tests {
                     by,
                     limit: 500,
                     series: 6,
+                    members: None,
                     carriers: &[4].into(),
                     recording_since: 0,
                     now: NOW,

@@ -76,7 +76,10 @@ struct State {
     /// By identity key.
     apps: HashMap<String, AppInfo>,
     networks: HashMap<String, NetworkInfo>,
-    rules: HashMap<Target, Rule>,
+    /// All of them, whether or not they apply right now.
+    rules: HashMap<RuleKey, Rule>,
+    /// By name.
+    groups: Vec<AppGroup>,
     blocks: Vec<Block>,
     vpn_only: bool,
     allowances: Vec<AllowanceState>,
@@ -203,26 +206,45 @@ impl Engine {
         let changed = {
             let mut state = self.state.lock().unwrap();
             match &request {
-                Request::SetRule { target, rule } => Some(state.set_rule(*target, *rule)),
-                Request::AddBlock { destination, label } => {
-                    Some(state.add_block(*destination, label))
+                Request::SetRule {
+                    key,
+                    rule,
+                    replaces,
+                } => Some(
+                    state
+                        .set_rule(*key, *rule, *replaces)
+                        .map(|()| Response::Done),
+                ),
+                Request::SaveGroup { id, name, members } => {
+                    Some(state.save_group(*id, name, members).map(Response::Group))
                 }
-                Request::RemoveBlock { destination } => Some(state.remove_block(*destination)),
-                Request::SetVpnOnly(on) => Some(state.set_vpn_only(*on)),
-                Request::SetAllowance { network, allowance } => {
-                    Some(state.set_allowance(*network, *allowance))
+                Request::RemoveGroup(id) => Some(state.remove_group(*id).map(|()| Response::Done)),
+                Request::AddBlock { destination, label } => Some(
+                    state
+                        .add_block(*destination, label)
+                        .map(|()| Response::Done),
+                ),
+                Request::RemoveBlock { destination } => {
+                    Some(state.remove_block(*destination).map(|()| Response::Done))
                 }
+                Request::SetVpnOnly(on) => Some(state.set_vpn_only(*on).map(|()| Response::Done)),
+                Request::SetAllowance { network, allowance } => Some(
+                    state
+                        .set_allowance(*network, *allowance)
+                        .map(|()| Response::Done),
+                ),
                 _ => None,
             }
         };
         if let Some(changed) = changed {
-            if let Err(problem) = changed {
-                return Response::Error(problem);
-            }
+            let answer = match changed {
+                Ok(answer) => answer,
+                Err(problem) => return Response::Error(problem),
+            };
             // Whoever changed a rule wants to know now whether it works.
             self.enforcer.lock().unwrap().failure = None;
             self.enforce();
-            return Response::Done;
+            return answer;
         }
         if let Request::Analyze {
             edges,
@@ -252,14 +274,16 @@ impl Engine {
         if !(2..=2000).contains(&edges.len()) || !edges.is_sorted() {
             return Response::Error("an analysis needs 2 to 2000 ascending edges".into());
         }
-        let (carriers, recording_since) = {
+        let (carriers, members, recording_since) = {
             let mut state = self.state.lock().unwrap();
             state.flush();
+            let members = match filter.group.map(|id| state.group(id)).transpose() {
+                Ok(group) => group.map(|group| group.members.clone()),
+                Err(problem) => return Response::Error(problem),
+            };
             let carriers = state.apps.values().filter(|app| app.carrier);
-            (
-                carriers.map(|app| app.id).collect(),
-                state.store.recording_since,
-            )
+            let carriers = carriers.map(|app| app.id).collect();
+            (carriers, members, state.store.recording_since)
         };
         let query = Query {
             edges,
@@ -267,6 +291,7 @@ impl Engine {
             by,
             limit: limit.min(1000) as usize,
             series: series as usize,
+            members: members.as_deref(),
             carriers: &carriers,
             recording_since,
             now: now(),
@@ -282,7 +307,7 @@ impl Engine {
         let mut enforcer = self.enforcer.lock().unwrap();
         let (plan, gates) = {
             let state = self.state.lock().unwrap();
-            state.enforcement()
+            state.enforcement(&Zoned::now())
         };
 
         let working = |limiter: &Limiter| !limiter.failed() && limiter.update(&plan);
@@ -340,6 +365,7 @@ impl State {
             apps: store.apps()?.into_iter().collect(),
             networks: store.networks()?.into_iter().collect(),
             rules: store.rules()?,
+            groups: store.groups()?,
             blocks: store.blocks()?,
             vpn_only: store.vpn_only()?,
             allowances: Vec::new(),
@@ -724,9 +750,12 @@ impl State {
         Some(id)
     }
 
-    /// What the limiter and the filtering platform are to do right now.
-    fn enforcement(&self) -> (Plan, Vec<Gate>) {
-        let rules = policy::effective(&self.rules, &self.allowances);
+    /// What the limiter and the filtering platform are to do at `now`.
+    fn enforcement(&self, now: &Zoned) -> (Plan, Vec<Gate>) {
+        let weekday = now.weekday().to_monday_zero_offset() as u8;
+        let minute = now.hour() as u16 * 60 + now.minute() as u16;
+        let rules = active_rules(&self.rules, weekday, minute);
+        let rules = policy::effective(&rules, &self.allowances);
         let programs: Vec<Program> = self
             .apps
             .values()
@@ -738,7 +767,14 @@ impl State {
             })
             .collect();
         let blocks: Vec<Destination> = self.blocks.iter().map(|block| block.destination).collect();
-        let gates = policy::gates(&rules, self.vpn_only, &blocks, &programs, &self.interfaces);
+        let gates = policy::gates(
+            &rules,
+            &self.groups,
+            self.vpn_only,
+            &blocks,
+            &programs,
+            &self.interfaces,
+        );
 
         let limits: HashMap<Target, Limits> = rules
             .iter()
@@ -748,7 +784,22 @@ impl State {
         if limits.is_empty() {
             return (Plan::default(), gates);
         }
-        let limited: HashSet<AppId> = limits.keys().filter_map(|target| target.app).collect();
+        let mut limited: HashSet<AppId> = HashSet::new();
+        let mut groups: HashMap<AppId, Vec<AppGroupId>> = HashMap::new();
+        for group in &self.groups {
+            let subject = Subject::Group(group.id);
+            if limits.keys().any(|target| target.subject == subject) {
+                for app in &group.members {
+                    limited.insert(*app);
+                    groups.entry(*app).or_default().push(group.id);
+                }
+            }
+        }
+        for target in limits.keys() {
+            if let Subject::App(app) = target.subject {
+                limited.insert(app);
+            }
+        }
         let plan = Plan {
             limits,
             apps: self
@@ -757,6 +808,7 @@ impl State {
                 .filter(|(_, app)| limited.contains(&app.id))
                 .map(|(key, app)| (key.clone(), app.id))
                 .collect(),
+            groups,
             interfaces: self
                 .interfaces
                 .iter()
@@ -776,30 +828,107 @@ impl State {
             .map(|network| network.id)
     }
 
-    fn set_rule(&mut self, target: Target, rule: Rule) -> Result<(), String> {
-        if let Some(id) = target.app {
-            let app = self
-                .apps
-                .values()
-                .find(|app| app.id == id)
-                .ok_or("no such app")?;
-            if rule.access != Access::Unset && !app.can_block {
-                return Err(format!("{} cannot be blocked on its own", app.name));
+    fn set_rule(
+        &mut self,
+        key: RuleKey,
+        rule: Rule,
+        replaces: Option<RuleKey>,
+    ) -> Result<(), String> {
+        let RuleKey { target, schedule } = key;
+        // Whatever it is about may be gone. Its rules can still be removed.
+        if !rule.is_empty() {
+            match target.subject {
+                Subject::Everything => {}
+                Subject::Group(id) => _ = self.group(id)?,
+                Subject::App(id) => {
+                    let app = self.apps.values().find(|app| app.id == id);
+                    let app = app.ok_or("no such app")?;
+                    if rule.access != Access::Unset && !app.can_block {
+                        return Err(format!("{} cannot be blocked on its own", app.name));
+                    }
+                }
+            }
+            self.known_network(target.network)?;
+            if schedule.is_some_and(|schedule| !schedule.is_valid()) {
+                return Err("choose at least one day and times between 00:00 and 23:59".into());
+            }
+            if key.target == Target::EVERYTHING
+                && schedule.is_none()
+                && rule.access == Access::Allowed
+            {
+                return Err("there is nothing broader that this could be an exception to".into());
+            }
+            check_limits(rule.down_limit, rule.up_limit)?;
+            if self.rules.len() >= MAX_RULES && !self.rules.contains_key(&key) {
+                return Err(format!("there can be at most {MAX_RULES} rules"));
             }
         }
-        self.known_network(target.network)?;
-        if target == Target::EVERYTHING && rule.access == Access::Allowed {
-            return Err("there is nothing broader that this could be an exception to".into());
-        }
-        check_limits(rule.down_limit, rule.up_limit)?;
         self.store
-            .save_rule(target, rule)
+            .save_rule(key, rule, replaces)
             .map_err(|e| e.to_string())?;
-        if rule.is_empty() {
-            self.rules.remove(&target);
-        } else {
-            self.rules.insert(target, rule);
+        for old in replaces.into_iter().chain([key]) {
+            self.rules.remove(&old);
         }
+        if !rule.is_empty() {
+            self.rules.insert(key, rule);
+        }
+        self.revision += 1;
+        Ok(())
+    }
+
+    fn group(&self, id: AppGroupId) -> Result<&AppGroup, String> {
+        let group = self.groups.iter().find(|group| group.id == id);
+        group.ok_or_else(|| "no such app group".into())
+    }
+
+    fn save_group(
+        &mut self,
+        id: Option<AppGroupId>,
+        name: &str,
+        members: &[AppId],
+    ) -> Result<AppGroupId, String> {
+        if let Some(id) = id {
+            self.group(id)?;
+        } else if self.groups.len() >= MAX_APP_GROUPS {
+            return Err(format!("there can be at most {MAX_APP_GROUPS} app groups"));
+        }
+        let name = name.split_whitespace().collect::<Vec<_>>().join(" ");
+        if name.is_empty() {
+            return Err("give the group a name".into());
+        }
+        if name.chars().count() > MAX_NAME {
+            return Err(format!("a name can have at most {MAX_NAME} characters"));
+        }
+        let same = |group: &&AppGroup| group.name.to_lowercase() == name.to_lowercase();
+        if self
+            .groups
+            .iter()
+            .filter(|g| Some(g.id) != id)
+            .any(|g| same(&g))
+        {
+            return Err(format!("there already is a group called {name}"));
+        }
+        let known: HashSet<AppId> = self.apps.values().map(|app| app.id).collect();
+        if members.iter().any(|app| !known.contains(app)) {
+            return Err("no such app".into());
+        }
+        let id = self
+            .store
+            .save_group(id, &name, members)
+            .map_err(|e| e.to_string())?;
+        self.reload_groups()?;
+        Ok(id)
+    }
+
+    fn remove_group(&mut self, id: AppGroupId) -> Result<(), String> {
+        self.store.remove_group(id).map_err(|e| e.to_string())?;
+        self.rules
+            .retain(|key, _| key.target.subject != Subject::Group(id));
+        self.reload_groups()
+    }
+
+    fn reload_groups(&mut self) -> Result<(), String> {
+        self.groups = self.store.groups().map_err(|e| e.to_string())?;
         self.revision += 1;
         Ok(())
     }
@@ -954,6 +1083,8 @@ impl State {
             },
             Request::Analyze { .. }
             | Request::SetRule { .. }
+            | Request::SaveGroup { .. }
+            | Request::RemoveGroup(_)
             | Request::AddBlock { .. }
             | Request::RemoveBlock { .. }
             | Request::SetVpnOnly(_)
@@ -1029,13 +1160,21 @@ impl State {
         let mut networks: Vec<_> = self.networks.values().cloned().collect();
         networks.sort_by_key(|network| network.id);
         let mut rules: Vec<_> = self.rules.iter().map(|(app, rule)| (*app, *rule)).collect();
-        rules.sort_by_key(|(target, _)| (target.precision(), target.app, target.network));
+        rules.sort_by_key(|(key, _)| {
+            let id = match key.target.subject {
+                Subject::Everything => 0,
+                Subject::Group(id) | Subject::App(id) => id,
+            };
+            let target = key.target;
+            (target.precision(), id, target.network, key.schedule)
+        });
         Catalog {
             apps,
             networks,
             active: self.active.clone(),
             proxies: self.proxies.clone(),
             rules,
+            groups: self.groups.clone(),
             blocks: self.blocks.clone(),
             vpn_only: self.vpn_only,
         }
@@ -1230,59 +1369,155 @@ mod tests {
         assert_eq!(service(Protocol::Udp, 5353, 5353, 0), (5353, false));
     }
 
+    fn always(target: Target) -> RuleKey {
+        RuleKey {
+            target,
+            schedule: None,
+        }
+    }
+
+    fn block() -> Rule {
+        Rule {
+            access: Access::Blocked,
+            ..Default::default()
+        }
+    }
+
+    fn limit(down: u64) -> Rule {
+        Rule {
+            down_limit: Some(down),
+            ..Default::default()
+        }
+    }
+
     #[test]
     fn rules_are_checked() {
         let mut state = state("rules");
+        let now = Zoned::now();
         let system = state.processes.identify(4);
         let system = state.app_id(&system).unwrap();
         let me = state.processes.identify(std::process::id());
         let me = state.app_id(&me).unwrap();
-        let only = |app| Target {
-            app: Some(app),
-            network: None,
-        };
-        let block = Rule {
-            access: Access::Blocked,
+        let only = |app| always(Target::app(app));
+        let everything = always(Target::EVERYTHING);
+        let allow = Rule {
+            access: Access::Allowed,
             ..Default::default()
+        };
+        let elsewhere = always(Target {
+            subject: Subject::Everything,
+            network: Some(99),
+        });
+        let no_group = always(Target {
+            subject: Subject::Group(99),
+            network: None,
+        });
+        let never = RuleKey {
+            schedule: Some(Schedule {
+                days: 0,
+                from: 0,
+                to: 0,
+            }),
+            ..everything
+        };
+        for (key, rule) in [
+            (only(system), block()),
+            (only(999), block()),
+            (elsewhere, block()),
+            (no_group, block()),
+            (never, block()),
+            (everything, allow),
+            (only(me), limit(MIN_LIMIT - 1)),
+        ] {
+            assert!(state.set_rule(key, rule, None).is_err(), "{key:?}");
+        }
+        // Removing one is fine even if what it was about is gone.
+        state.set_rule(only(999), Rule::default(), None).unwrap();
+        assert!(
+            state.enforcement(&now).0.limits.is_empty() && state.enforcement(&now).1.is_empty()
+        );
+
+        // Kernel traffic can be limited, though not blocked.
+        state.set_rule(only(system), limit(50_000), None).unwrap();
+        state.set_rule(everything, limit(90_000), None).unwrap();
+        let (plan, gates) = state.enforcement(&now);
+        assert_eq!((plan.limits.len(), plan.apps.len(), gates.len()), (2, 1, 0));
+        state
+            .set_rule(only(me), block(), Some(only(system)))
+            .unwrap();
+        assert_eq!(state.rules.len(), 2);
+        assert!(!state.enforcement(&now).1.is_empty());
+        for key in [only(me), everything] {
+            state.set_rule(key, Rule::default(), None).unwrap();
+        }
+        assert!(state.enforcement(&now).1.is_empty());
+        state.set_vpn_only(true).unwrap();
+        assert!(!state.enforcement(&now).1.is_empty());
+    }
+
+    #[test]
+    fn schedules_come_and_go_by_themselves() {
+        let mut state = state("schedule");
+        let everything = always(Target::EVERYTHING);
+        let evening = RuleKey {
+            schedule: Some(Schedule {
+                days: Schedule::EVERY_DAY,
+                from: 17 * 60,
+                to: 21 * 60,
+            }),
+            ..everything
         };
         let allow = Rule {
             access: Access::Allowed,
             ..Default::default()
         };
-        let limit = |down| Rule {
-            down_limit: Some(down),
-            ..Default::default()
+        state.set_rule(everything, block(), None).unwrap();
+        state.set_rule(evening, allow, None).unwrap();
+        let blocked = |time: &str| {
+            let now = format!("2026-12-26T{time}[Asia/Colombo]");
+            !state.enforcement(&now.parse().unwrap()).1.is_empty()
         };
-        assert!(state.set_rule(only(system), block).is_err());
-        assert!(state.set_rule(only(999), Rule::default()).is_err());
+        assert!(blocked("16:59") && !blocked("17:00") && !blocked("20:59") && blocked("21:00"));
+    }
+
+    #[test]
+    fn groups_share_limits_and_are_checked() {
+        let mut state = state("groups");
+        let now = Zoned::now();
+        let me = state.processes.identify(std::process::id());
+        let me = state.app_id(&me).unwrap();
+        let system = state.processes.identify(4);
+        let system = state.app_id(&system).unwrap();
+        assert!(state.save_group(None, "  ", &[]).is_err());
+        assert!(state.save_group(None, "Games", &[999]).is_err());
+        assert!(state.save_group(Some(5), "Games", &[]).is_err());
         assert!(
             state
-                .set_rule(
-                    Target {
-                        app: None,
-                        network: Some(99)
-                    },
-                    block
-                )
+                .save_group(None, &"x".repeat(MAX_NAME + 1), &[])
                 .is_err()
         );
-        assert!(state.set_rule(Target::EVERYTHING, allow).is_err());
-        assert!(state.set_rule(only(me), limit(MIN_LIMIT - 1)).is_err());
-        assert!(state.enforcement().0.limits.is_empty() && state.enforcement().1.is_empty());
+        let id = state
+            .save_group(None, " My  Games ", &[me, system])
+            .unwrap();
+        assert_eq!(state.group(id).unwrap().name, "My Games");
+        assert!(state.save_group(None, "my games", &[]).is_err());
+        state
+            .save_group(Some(id), "MY GAMES", &[me, system])
+            .unwrap();
 
-        // Kernel traffic can be limited, though not blocked.
-        state.set_rule(only(system), limit(50_000)).unwrap();
-        state.set_rule(Target::EVERYTHING, limit(90_000)).unwrap();
-        let (plan, gates) = state.enforcement();
-        assert_eq!((plan.limits.len(), plan.apps.len(), gates.len()), (2, 1, 0));
-        state.set_rule(only(me), block).unwrap();
-        assert!(!state.enforcement().1.is_empty());
-        for target in [only(me), only(system), Target::EVERYTHING] {
-            state.set_rule(target, Rule::default()).unwrap();
-        }
-        assert!(state.enforcement().1.is_empty());
-        state.set_vpn_only(true).unwrap();
-        assert!(!state.enforcement().1.is_empty());
+        let key = always(Target {
+            subject: Subject::Group(id),
+            network: None,
+        });
+        state.set_rule(key, limit(50_000), None).unwrap();
+        let (plan, _) = state.enforcement(&now);
+        assert_eq!((plan.limits.len(), plan.apps.len()), (1, 2));
+        assert_eq!(plan.groups[&me], [id]);
+        // Leaving the group ends the limit for that app at once.
+        state.save_group(Some(id), "Games", &[system]).unwrap();
+        assert!(!state.enforcement(&now).0.groups.contains_key(&me));
+        state.remove_group(id).unwrap();
+        assert!(state.rules.is_empty() && state.enforcement(&now).0.limits.is_empty());
     }
 
     #[test]
@@ -1309,21 +1544,21 @@ mod tests {
         state.set_allowance(None, Some(allowance)).unwrap();
         // What was used before counts, once, and only as asked for.
         assert_eq!(used(&state), 500);
-        assert!(state.enforcement().1.is_empty());
+        assert!(state.enforcement(&Zoned::now()).1.is_empty());
         let more = Traffic {
             down: 500,
             up: 9000,
         };
         state.use_allowances(now(), more, &HashMap::new());
         assert_eq!(used(&state), 1000);
-        assert!(!state.enforcement().1.is_empty());
+        assert!(!state.enforcement(&Zoned::now()).1.is_empty());
 
         // A new period starts from what is in the database for it.
         state.allowances[0].period_start -= 86_400 * 40;
         state.allowances[0].period_end = now() - 1;
         state.use_allowances(now(), Traffic::ZERO, &HashMap::new());
         assert_eq!(used(&state), 300);
-        assert!(state.enforcement().1.is_empty());
+        assert!(state.enforcement(&Zoned::now()).1.is_empty());
         state.set_allowance(None, None).unwrap();
         assert!(state.allowances.is_empty());
     }

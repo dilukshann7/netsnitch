@@ -3,17 +3,19 @@
 use std::time::Duration;
 
 use egui::{Align2, Color32, CursorIcon, Rect, ScrollArea, Sense, Ui, pos2, vec2};
-use netsnitch_protocol::{Access, AppId, AppInfo, NetworkId, Request, Rule, Target, Traffic};
+use netsnitch_protocol::{
+    Access, AppGroupId, AppId, AppInfo, NetworkId, Request, Rule, Subject, Target, Traffic,
+};
 
 use super::dialogs::{network_choices, network_menu};
 use super::editor::{self, Flow, Limits, Setting};
-use super::{Column, Sort, Span, Table, analytics, copyable, heading, remote_name, rules};
+use super::{Column, Sort, Span, Table, analytics, copyable, groups, heading, remote_name, rules};
 use crate::app::{Action, Cx, GAP};
 use crate::charts::{self, Bars, Metric};
-use crate::explain::{self, Tone};
+use crate::explain;
 use crate::format;
 use crate::icons::Icon;
-use crate::policy::Cause;
+use crate::policy::{Cause, Verdict};
 use crate::theme::{self, Face, Weight};
 use crate::timeframe::Timeframe;
 use crate::widgets::{self, Look};
@@ -73,10 +75,14 @@ struct Row {
     app: AppId,
     used: Traffic,
     now: (f64, f64),
-    /// The app's own rule for any network.
+    /// The app's own rule for any network, as it holds right now.
     rule: Rule,
     /// Networks it has a rule of its own for.
     places: usize,
+    /// It has a rule that does not apply right now.
+    waiting: bool,
+    /// The tightest limit it shares with a group, and the group.
+    shared: Option<(Rule, AppGroupId)>,
     /// Blocked by something broader than its own rule.
     stopped: Option<Cause>,
 }
@@ -157,17 +163,22 @@ pub fn show(ui: &mut Ui, area: Rect, state: &mut State, cx: &mut Cx<'_>) {
             .iter()
             .find(|(id, ..)| *id == app.id)
             .map_or((0.0, 0.0), |r| (r.1, r.2));
-        let own = |t: &&(Target, Rule)| t.0.app == Some(app.id);
-        let rules = cx.data.catalog.rules.iter().filter(own).count();
-        let target = Target {
-            app: Some(app.id),
-            network: None,
-        };
-        let rule = cx.data.rule(target);
-        let places = rules - usize::from(!rule.is_empty());
-        let stopped = cx.data.verdict(app.id).blocked;
-        let stopped = stopped.filter(|c| *c != Cause::Rule(target));
-        let relevant = !used.is_zero() || rules > 0 || state.span == Span::Ever;
+        let target = Target::app(app.id);
+        let own = cx.data.catalog.rules.iter();
+        let own = own.filter(|(key, _)| key.target.subject == target.subject);
+        let mut places: Vec<_> = own.clone().filter_map(|(k, _)| k.target.network).collect();
+        places.sort_unstable();
+        places.dedup();
+        let rule = cx.data.current(target);
+        let verdict = cx.data.verdict(app.id);
+        let stopped = verdict.blocked.filter(|c| *c != Cause::Rule(target));
+        let shared = shared_limit(&verdict);
+        let groups = cx.data.groups_of(app.id);
+        let grouped = cx.data.catalog.rules.iter().any(|(key, _)| {
+            matches!(key.target.subject, Subject::Group(group) if groups.contains(&group))
+        });
+        let ruled = own.clone().next().is_some() || grouped;
+        let relevant = !used.is_zero() || ruled || state.span == Span::Ever;
         let found = needle.is_empty()
             || app.name.to_lowercase().contains(&needle)
             || app.path.to_lowercase().contains(&needle)
@@ -175,20 +186,44 @@ pub fn show(ui: &mut Ui, area: Rect, state: &mut State, cx: &mut Cx<'_>) {
                 .service
                 .as_ref()
                 .is_some_and(|s| s.to_lowercase().contains(&needle));
-        let wanted = state.show == Show::All || rules > 0;
+        let wanted = state.show == Show::All || ruled;
         if (relevant || !needle.is_empty()) && found && wanted {
             rows.push(Row {
                 app: app.id,
                 used,
                 now,
                 rule,
-                places,
+                places: places.len(),
+                waiting: own.count() > 0,
+                shared,
                 stopped,
             });
         }
     }
     sort(&mut rows, state.sort, cx);
     table(ui, list, &rows, whole, loading, state, cx);
+}
+
+/// The lowest limits that come from one of the app's groups.
+fn shared_limit(verdict: &Verdict) -> Option<(Rule, AppGroupId)> {
+    let limits = verdict.limits.iter().filter_map(|limit| match limit.cause {
+        Cause::Rule(Target {
+            subject: Subject::Group(group),
+            ..
+        }) => Some((limit, group)),
+        _ => None,
+    });
+    // The download is what people notice.
+    let order = |limit: Option<u64>| limit.unwrap_or(u64::MAX);
+    let tightest = limits.min_by_key(|(limit, _)| (order(limit.down), order(limit.up)));
+    tightest.map(|(limit, group)| {
+        let rule = Rule {
+            down_limit: limit.down,
+            up_limit: limit.up,
+            access: Access::Unset,
+        };
+        (rule, group)
+    })
 }
 
 fn sort(rows: &mut [Row], sort: Sort<Key>, cx: &Cx<'_>) {
@@ -203,7 +238,8 @@ fn sort(rows: &mut [Row], sort: Sort<Key>, cx: &Cx<'_>) {
             Key::Rule => {
                 let rank = |r: &Row| {
                     let blocked = r.stopped.is_some() || r.rule.access == Access::Blocked;
-                    (blocked, r.rule.has_limit(), !r.rule.is_empty(), r.places)
+                    let limited = r.rule.has_limit() || r.shared.is_some();
+                    (blocked, limited, !r.rule.is_empty(), r.waiting)
                 };
                 rank(a).cmp(&rank(b))
             }
@@ -418,9 +454,12 @@ fn app_row(
             };
             rules::rule_badge(ui, at - vec2(0.0, 8.0), blocked, cell.width());
             let why = match cause {
-                Cause::Rule(target) if target.app.is_some() => "On its network",
-                Cause::Rule(target) if target.network.is_some() => "Network",
-                Cause::Rule(_) => "Whole PC",
+                Cause::Rule(target) => match target.subject {
+                    Subject::App(_) => "On its network",
+                    Subject::Group(group) => cx.data.group_name(group),
+                    Subject::Everything if target.network.is_some() => "Network",
+                    Subject::Everything => "Whole PC",
+                },
                 Cause::Allowance(_) => "Data used up",
                 Cause::VpnOnly => "VPN only",
             };
@@ -429,8 +468,23 @@ fn app_row(
             theme::fit(painter, at, Align2::LEFT_CENTER, why, theme::SMALL, room);
         } else if !row.rule.is_empty() {
             rules::rule_badge(ui, at, row.rule, cell.width());
-        } else if row.places > 0 {
-            let words = format::count(row.places, "network", "networks");
+        } else if let Some((rule, group)) = row.shared {
+            // Only one of two limits, as the group's name needs the other line.
+            let one = Rule {
+                up_limit: rule.up_limit.filter(|_| rule.down_limit.is_none()),
+                ..rule
+            };
+            rules::rule_badge(ui, at - vec2(0.0, 8.0), one, cell.width());
+            let at = at + vec2(21.0, 9.0);
+            let name = cx.data.group_name(group);
+            let room = cell.width() - 21.0;
+            theme::fit(painter, at, Align2::LEFT_CENTER, name, theme::SMALL, room);
+        } else if row.places > 0 || row.waiting {
+            let words = if row.places > 0 {
+                format::count(row.places, "network", "networks")
+            } else {
+                "Scheduled".into()
+            };
             theme::fit(
                 painter,
                 at,
@@ -561,6 +615,9 @@ fn details(ui: &mut Ui, flow: &mut Flow, app: &AppInfo, state: &mut State, cx: &
     flow.heading(ui, "Rule");
     rule_editor(ui, flow, app, state, cx);
 
+    flow.heading(ui, "Groups");
+    groups::of_app(ui, flow, app.id, cx);
+
     flow.heading(ui, "Last 14 days");
     let edges = time::day_edges(&cx.now, 14);
     let label = "See in Analytics";
@@ -657,22 +714,19 @@ fn rule_editor(ui: &mut Ui, flow: &mut Flow, app: &AppInfo, state: &mut State, c
 
     let network = state.network.1;
     let target = Target {
-        app: Some(app.id),
         network,
+        ..Target::app(app.id)
     };
     let saved = cx.data.rule(target);
     let verdict = match network {
         Some(network) => cx.data.verdict_on(app.id, network),
         None => cx.data.verdict(app.id),
     };
-    if let Some((tone, text)) = explain::verdict(cx.data, &verdict, target) {
-        let (fill, ink) = match tone {
-            Tone::Blocked => (editor::ALARM, theme::BAD),
-            Tone::Slowed => (editor::CAREFUL, theme::WARN),
-            Tone::Allowed => (editor::CALM, theme::INK),
-        };
+    if let Some((tone, text)) = explain::verdict(cx.data, &cx.calendar(), &verdict, target) {
+        let (fill, ink) = editor::colors(tone);
         editor::remark(ui, flow, &text, fill, ink);
     }
+    editor::takeover(ui, flow, target, cx);
     if network.is_some_and(|n| cx.data.active(n).is_none()) {
         let text = "This network is not connected. Its rule takes effect when it is.";
         editor::remark(ui, flow, text, editor::CALM, theme::INK);
@@ -707,12 +761,12 @@ fn rule_editor(ui: &mut Ui, flow: &mut Flow, app: &AppInfo, state: &mut State, c
     }
     // An exception only helps against something broader, and not against a
     // block that is really about the proxy it goes through.
-    let own = Some(Cause::Rule(target));
-    let broader = verdict.blocked.is_some_and(|c| Some(c) != own) && verdict.through.is_none();
+    let less = |cause: Cause| cause.precision() < target.precision();
+    let broader = verdict.blocked.is_some_and(less) && verdict.through.is_none();
     if allowed || (broader && app.can_block) {
         let setting = Setting {
             label: "Allow anyway",
-            about: "Gets through even while its network or the whole PC is blocked.",
+            about: "Gets through even while a group, its network or the whole PC is blocked.",
             on: allowed,
             enabled: ready,
             alarming: false,
@@ -727,19 +781,18 @@ fn rule_editor(ui: &mut Ui, flow: &mut Flow, app: &AppInfo, state: &mut State, c
     }
     if let Some(access) = change {
         let rule = Rule { access, ..saved };
-        cx.actions
-            .push(Action::Change(Request::SetRule { target, rule }));
+        cx.actions.push(editor::change_rule(target, rule));
     }
+    editor::scheduled(ui, flow, target, cx);
+    flow.y += 4.0;
 
-    let others = cx
-        .data
-        .catalog
-        .rules
-        .iter()
-        .filter(|(t, _)| t.app == Some(app.id) && t.network.is_some() && t.network != network);
-    let others: Vec<_> = others
-        .filter_map(|(t, _)| t.network.map(|n| cx.data.network_name(n).to_owned()))
-        .collect();
+    let others = cx.data.catalog.rules.iter().filter_map(|(key, _)| {
+        let same = key.target.subject == target.subject && key.target.network != network;
+        key.target.network.filter(|_| same)
+    });
+    let mut others: Vec<_> = others.map(|n| cx.data.network_name(n).to_owned()).collect();
+    others.sort();
+    others.dedup();
     if !others.is_empty() {
         let text = format!("It also has a rule for {}.", others.join(" and "));
         flow.words(ui, &text, theme::SMALL, 0.0);

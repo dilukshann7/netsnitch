@@ -9,9 +9,12 @@ use egui::{
 };
 use jiff::Zoned;
 use jiff::civil::Weekday;
-use netsnitch_protocol::{Allowance, AppId, Filter, NetworkId, Request, Target};
+use netsnitch_protocol::{
+    Allowance, AppGroupId, AppId, Filter, NetworkId, Request, RuleKey, Target,
+};
 
 use crate::alerts::Seen;
+use crate::changes::{Change, Job};
 use crate::data::{Data, Link};
 use crate::icons::{self, AppIcons, Icon};
 use crate::pages::dialogs::{Dialog, Step};
@@ -65,11 +68,18 @@ pub enum Action {
     Go(Page),
     OpenApp(AppId),
     Analyze(Timeframe, Filter),
-    /// A change to rules, blocks or allowances. Reported with an undo.
-    Change(Request),
-    EditRule(Target),
-    /// Opens the rule for an app or network, or starts a new one.
-    AddRule(Option<AppId>, Option<NetworkId>),
+    /// A change to rules, groups, blocks or allowances. Reported with an undo.
+    Change(Change),
+    EditRule(RuleKey),
+    /// Opens the rule for all the time, or starts a new one.
+    AddRule(Target),
+    /// Starts a new rule for certain times.
+    AddTimes(Target),
+    /// Starts a new group, with this app in it.
+    AddGroup(Option<AppId>),
+    EditGroup(AppGroupId),
+    /// Asks first if rules go with it.
+    RemoveGroup(AppGroupId),
     AddAllowance,
     /// `None` is the whole PC.
     EditAllowance(Option<NetworkId>),
@@ -77,6 +87,12 @@ pub enum Action {
     Copy(String),
     /// Suggested file name and contents.
     Export(String, Vec<format::CsvRow>),
+}
+
+impl Action {
+    pub fn change(request: Request) -> Self {
+        Self::Change(request.into())
+    }
 }
 
 /// Everything a page gets to work with.
@@ -121,14 +137,14 @@ pub struct App {
     clock: Clock,
     demo: bool,
     first_name: Option<String>,
-    first_weekday: Weekday,
+    pub first_weekday: Weekday,
     setup_running: Option<Setup>,
     confirm_removal: bool,
     pub dialog: Option<Dialog>,
     seen: Seen,
     toasts: Toasts,
-    /// How to take back each change that is on its way.
-    undo: Vec<(Request, Option<Request>)>,
+    /// Changes that are on their way.
+    jobs: Vec<Job>,
     finished: Receiver<Finished>,
     report: Sender<Finished>,
     #[cfg(test)]
@@ -168,7 +184,7 @@ impl App {
             dialog: None,
             seen,
             toasts: Toasts::default(),
-            undo: Vec::new(),
+            jobs: Vec::new(),
             finished,
             report,
             #[cfg(test)]
@@ -192,6 +208,11 @@ impl App {
     }
 
     #[cfg(test)]
+    pub fn data(&self) -> &Data {
+        &self.data
+    }
+
+    #[cfg(test)]
     pub fn newest_tick(&self) -> u64 {
         self.data.ticks.back().map_or(0, |t| t.seq)
     }
@@ -204,7 +225,13 @@ impl App {
         let ctx = ui.ctx().clone();
         self.data.pump();
         self.icons.pump(&ctx);
+        let now = self.clock.now();
+        self.data.tell_time(&now);
         self.receive();
+        if let Some(rest) = self.data.quiet_for(&now) {
+            // A schedule begins or ends then, and something looks different.
+            ctx.request_repaint_after(rest);
+        }
 
         let visible = ctx.viewport_rect();
         // Windows can force a window below its minimum. Pages are then cut off
@@ -353,7 +380,7 @@ impl App {
             Step::Send(request) => {
                 dialog.error = None;
                 dialog.waiting = Some(request.clone());
-                actions.push(Action::Change(request));
+                actions.push(Action::change(request));
             }
             Step::Stay => {}
         }
@@ -542,22 +569,38 @@ impl App {
                 self.page = Page::Analytics;
                 self.analytics.open(timeframe, filter);
             }
-            Action::Change(request) => {
-                let undo = explain::inverse(&self.data, &request);
-                self.undo.push((request.clone(), undo));
-                self.data.change(request);
+            Action::Change(change) => {
+                if let Some(job) = Job::new(&self.data, change) {
+                    self.data.change(job.sent.clone());
+                    self.jobs.push(job);
+                }
             }
-            Action::EditRule(target) => {
-                self.dialog = Some(Dialog::edit_rule(target, self.data.rule(target)));
+            Action::EditRule(key) => {
+                self.dialog = Some(Dialog::edit_rule(key, self.data.saved(key)));
             }
-            Action::AddRule(app, network) => {
-                let target = Target { app, network };
+            Action::AddRule(target) => {
                 let saved = self.data.rule(target);
                 self.dialog = Some(if target == Target::EVERYTHING || saved.is_empty() {
-                    Dialog::add_rule(app, network)
+                    Dialog::add_rule(target)
                 } else {
-                    Dialog::edit_rule(target, saved)
+                    let schedule = None;
+                    Dialog::edit_rule(RuleKey { target, schedule }, saved)
                 });
+            }
+            Action::AddTimes(target) => self.dialog = Some(Dialog::add_times(target)),
+            Action::AddGroup(app) => {
+                self.dialog = Some(Dialog::group(None, "", app.as_slice()));
+            }
+            Action::EditGroup(id) => {
+                if let Some(group) = self.data.group(id) {
+                    self.dialog = Some(Dialog::group(Some(id), &group.name, &group.members));
+                }
+            }
+            Action::RemoveGroup(id) => {
+                if explain::group_rules(&self.data, id).is_empty() {
+                    return self.run(ctx, Action::change(Request::RemoveGroup(id)));
+                }
+                self.dialog = Some(Dialog::remove_group(id));
             }
             Action::AddAllowance => self.dialog = Some(self.allowance_dialog(None, None)),
             Action::EditAllowance(network) => {
@@ -630,15 +673,28 @@ impl App {
             }
         }
         for (request, result) in std::mem::take(&mut self.data.changes) {
-            let undo = self.undo.iter().position(|(own, _)| *own == request);
-            let undo = undo.and_then(|i| self.undo.remove(i).1);
-            let ours = |d: &Dialog| d.waiting.as_ref() == Some(&request);
+            let Some(index) = self.jobs.iter().position(|job| job.sent == request) else {
+                continue;
+            };
+            let next = match &result {
+                Ok(response) => self.jobs[index].answered(response),
+                Err(_) => None,
+            };
+            if let Some(next) = next {
+                self.data.change(next);
+                continue;
+            }
+            let job = self.jobs.remove(index);
+            // The dialog waits for the first request, which is the one it sent.
+            let ours = |d: &Dialog| {
+                d.waiting.is_some() && d.waiting.as_ref() == job.change.requests.first()
+            };
             let asked = self.dialog.as_ref().is_some_and(ours);
             match result {
-                Ok(()) => {
-                    let text = explain::done(&self.data, &request, undo.as_ref());
-                    let undo = undo.filter(|u| *u != request).map(Action::Change);
-                    self.toasts.push(text, true, undo);
+                Ok(_) => {
+                    let cal = self.calendar();
+                    let text = explain::done(&self.data, &job.change, job.undo.as_ref(), &cal);
+                    self.toasts.push(text, true, job.undo.map(Action::Change));
                     if asked {
                         self.dialog = None;
                     }
@@ -649,6 +705,11 @@ impl App {
                         dialog.waiting = None;
                         dialog.error = Some(error);
                     }
+                }
+                Err(error) if job.begun => {
+                    let undo = job.undo.map(Action::Change);
+                    self.toasts
+                        .push(format!("Not all of it was saved: {error}"), false, undo);
                 }
                 Err(error) => self.toast(format!("Not saved: {error}"), false),
             }

@@ -1,7 +1,8 @@
 //! Prints what the service reports, for development:
 //! `inspect [--pipe <name>] <live|catalog|connections|today|remotes|rates <app id>>`
 //! `inspect [--pipe <name>] analyze <app|site|address|network|port|connection> <minutes>`
-//! `inspect [--pipe <name>] rule <app or -> <network or -> <down B/s or -> <up B/s or -> [block|allow]`
+//! `inspect [--pipe <name>] rule <app, g<group> or -> <network or -> <down B/s or -> <up B/s or -> [block|allow|-] [from to]`,
+//! `group <name> <app>...`, `ungroup <id>`
 //! `inspect [--pipe <name>] <block|unblock> <address or -> [port]`, `vpn-only <on|off>`,
 //! `allowance <network or -> <bytes or -> <warn|slow|block>`
 
@@ -177,8 +178,15 @@ fn main() -> io::Result<()> {
         "rule" => {
             let number = |at: usize| args.get(at).and_then(|text| text.parse().ok());
             let word = |at: usize| args.get(at).map(String::as_str);
+            // `g3` is app group 3.
+            let group = word(1).and_then(|text| text.strip_prefix('g')?.parse().ok());
+            let subject = match (group, number(1)) {
+                (Some(group), _) => Subject::Group(group),
+                (None, Some(app)) => Subject::App(app as AppId),
+                _ => Subject::Everything,
+            };
             let target = Target {
-                app: number(1).map(|id: u64| id as AppId),
+                subject,
                 network: number(2).map(|id: u64| id as NetworkId),
             };
             let access = match word(5) {
@@ -191,7 +199,36 @@ fn main() -> io::Result<()> {
                 up_limit: number(4),
                 access,
             };
-            println!("{:?}", client.request(&Request::SetRule { target, rule })?);
+            let time = |at: usize| word(at).and_then(|text| text.parse().ok());
+            // Minutes after midnight, every day.
+            let schedule = time(6).zip(time(7)).map(|(from, to)| Schedule {
+                days: Schedule::EVERY_DAY,
+                from,
+                to,
+            });
+            let key = RuleKey { target, schedule };
+            let request = Request::SetRule {
+                key,
+                rule,
+                replaces: None,
+            };
+            println!("{:?}", client.request(&request)?);
+        }
+        "group" => {
+            let members = args[2..]
+                .iter()
+                .filter_map(|text| text.parse().ok())
+                .collect();
+            let request = Request::SaveGroup {
+                id: None,
+                name: args[1].clone(),
+                members,
+            };
+            println!("{:?}", client.request(&request)?);
+        }
+        "ungroup" => {
+            let id = args[1].parse().expect("a group id");
+            println!("{:?}", client.request(&Request::RemoveGroup(id))?);
         }
         "vpn-only" => {
             let on = args.get(1).is_some_and(|arg| arg == "on");

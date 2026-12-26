@@ -10,7 +10,7 @@ mod summary;
 mod table;
 
 use egui::{Align2, Color32, CursorIcon, Rect, ScrollArea, Sense, Ui, pos2, vec2};
-use netsnitch_protocol::{Dimension, Filter, Key, Reach, UnixTime};
+use netsnitch_protocol::{AppGroupId, Dimension, Filter, Key, Reach, UnixTime};
 
 use super::{Sort, Table, heading};
 use crate::app::{Cx, GAP};
@@ -136,7 +136,12 @@ pub fn show(ui: &mut Ui, area: Rect, state: &mut State, cx: &mut Cx<'_>) {
         pos2(area.left(), area.top() + 14.0),
         pos2(area.right(), area.top() + 50.0),
     );
-    let export = self::controls(ui, controls, compact, state, &cal);
+    // A group that is gone cannot be asked about.
+    let gone = |id: AppGroupId| cx.data.loaded && cx.data.group(id).is_none();
+    if state.filter.group.is_some_and(gone) {
+        state.filter.group = None;
+    }
+    let export = self::controls(ui, controls, compact, state, cx, &cal);
     let frame = gather(ui, state, cx, cal);
     let (content, _) = heading(ui.painter(), area, "Analytics", &subtitle(&frame), taken);
 
@@ -170,7 +175,14 @@ pub fn show(ui: &mut Ui, area: Rect, state: &mut State, cx: &mut Cx<'_>) {
 }
 
 /// The row beside the title. Returns whether an export was asked for.
-fn controls(ui: &mut Ui, row: Rect, compact: bool, state: &mut State, cal: &Calendar) -> bool {
+fn controls(
+    ui: &mut Ui,
+    row: Rect,
+    compact: bool,
+    state: &mut State,
+    cx: &Cx<'_>,
+    cal: &Calendar,
+) -> bool {
     let mut right = row.right();
     let mut slot = |width: f32, gap: f32| {
         right -= width;
@@ -199,7 +211,7 @@ fn controls(ui: &mut Ui, row: Rect, compact: bool, state: &mut State, cal: &Cale
     let middle = slot(if compact { 190.0 } else { 240.0 }, 4.0);
     let back = slot(36.0, 10.0);
     let reach = slot(152.0, 0.0);
-    widgets::dropdown(ui, reach, "Route", &mut state.filter.reach, &names::REACHES);
+    what(ui, reach, state, cx);
     for (rect, icon, name, by) in [
         (back, Icon::Back, "Earlier", -1),
         (next, Icon::Forward, "Later", 1),
@@ -244,6 +256,34 @@ fn controls(ui: &mut Ui, row: Rect, compact: bool, state: &mut State, cal: &Cale
         state.show(timeframe);
     }
     export
+}
+
+/// The menu for the route, with the app groups under it. A group becomes a
+/// filter of its own beside the route.
+fn what(ui: &mut Ui, rect: Rect, state: &mut State, cx: &Cx<'_>) {
+    #[derive(Clone, Copy, PartialEq)]
+    enum What {
+        Route(Reach),
+        Group(AppGroupId),
+    }
+    let groups = cx.data.catalog.groups.iter();
+    let groups: Vec<_> = groups
+        .map(|g| (g.id, format!("Group: {}", g.name)))
+        .collect();
+    let routes = names::REACHES.iter();
+    let mut options: Vec<_> = routes.map(|(r, label)| (What::Route(*r), *label)).collect();
+    options.extend(
+        groups
+            .iter()
+            .map(|(id, name)| (What::Group(*id), name.as_str())),
+    );
+    let mut picked = What::Route(state.filter.reach);
+    if widgets::dropdown(ui, rect, "Route", &mut picked, &options) {
+        match picked {
+            What::Route(reach) => state.filter.reach = reach,
+            What::Group(id) => state.filter.group = Some(id),
+        }
+    }
 }
 
 fn subtitle(frame: &Frame) -> String {

@@ -126,7 +126,8 @@ fn site(host: &str, ip: IpAddr) -> String {
 }
 
 impl Atom {
-    fn matches(&self, filter: &Filter) -> bool {
+    /// `members` are the apps of the filter's group, if it has one.
+    fn matches(&self, filter: &Filter, members: Option<&[AppId]>) -> bool {
         let reach = match filter.reach {
             Reach::Internet => matches!(self.scope, Scope::Internet | Scope::Vpn | Scope::Proxied),
             Reach::Direct => self.scope == Scope::Internet,
@@ -137,6 +138,7 @@ impl Atom {
         let site = filter.site.as_ref();
         reach
             && filter.app.is_none_or(|a| a == self.app)
+            && members.is_none_or(|m| m.contains(&self.app))
             && filter.network.is_none_or(|n| Some(n) == self.network)
             && filter.ip.is_none_or(|ip| ip == self.ip)
             && filter.service.is_none_or(|s| Some(s) == self.service)
@@ -278,7 +280,8 @@ impl Demo {
         let (from, to) = (edges[0], edges[edges.len() - 1]);
         let minutes = edges.iter().any(|e| e % BUCKET_SECS != 0);
         let mut atoms = self.atoms(from, to, minutes);
-        atoms.retain(|a| a.matches(filter));
+        let members = filter.group.map(|id| self.members(id));
+        atoms.retain(|a| a.matches(filter, members.as_deref()));
 
         let interval = |at: UnixTime| edges.partition_point(|e| *e <= at) - 1;
         let mut total = vec![Traffic::ZERO; edges.len() - 1];

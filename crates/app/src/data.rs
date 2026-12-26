@@ -11,13 +11,15 @@ use std::sync::Arc;
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
 use std::time::{Duration, Instant};
 
+use jiff::Zoned;
 use netsnitch_protocol::{
-    Access, ActiveNetwork, AllowanceState, AppId, AppInfo, Catalog, Client, NetworkId, NetworkInfo,
-    NetworkKind, OnceUsed, Request, Response, Rule, Scope, Scoped, Status, TICK_HISTORY, Target,
-    Tick, Traffic, attribute,
+    Access, ActiveNetwork, AllowanceState, AppGroup, AppGroupId, AppId, AppInfo, Catalog, Client,
+    NetworkId, NetworkInfo, NetworkKind, OnceUsed, Request, Response, Rule, RuleKey, Schedule,
+    Scope, Scoped, Status, TICK_HISTORY, Target, Tick, Traffic, active_rules, attribute,
 };
 
-use crate::policy::{Policy, Verdict, Way};
+use crate::policy::{Members, Policy, Verdict, Way, applying};
+use crate::schedule::{self, Moment};
 
 /// Something that answers requests: the service, or generated demo data.
 pub trait Backend: Send {
@@ -58,7 +60,7 @@ impl Link {
 
 enum Command {
     Fetch(Request),
-    /// Anything that changes rules, blocks or allowances.
+    /// Anything that changes rules, groups, blocks or allowances.
     Change(Request),
     /// Skip the wait before the next connection attempt.
     Reconnect,
@@ -69,7 +71,7 @@ enum Event {
     Live(Vec<Tick>, Status),
     Catalog(Catalog),
     Fetched(Request, Result<Arc<Response>, String>),
-    Changed(Request, Result<(), String>),
+    Changed(Request, Result<Response, String>),
 }
 
 struct Entry {
@@ -108,11 +110,19 @@ pub struct Data {
     /// When the newest tick arrived, for scrolling between ticks.
     pub tick_at: Instant,
     /// Changes the service has answered, for the UI to report.
-    pub changes: Vec<(Request, Result<(), String>)>,
+    pub changes: Vec<(Request, Result<Response, String>)>,
     /// Changes still waiting for their answer.
     pending: Vec<Request>,
     /// How each app last reached the internet.
     routes: HashMap<AppId, Scope>,
+    members: Members,
+    /// The rules that apply at `moment`.
+    applying: Vec<(Target, Rule)>,
+    moment: Moment,
+    /// When the next schedule begins or ends.
+    next_turn: Option<Zoned>,
+    /// `applying` is from before the newest catalog.
+    outdated: bool,
     apps: HashMap<AppId, usize>,
     networks: HashMap<NetworkId, usize>,
     cache: Vec<Entry>,
@@ -162,6 +172,11 @@ impl Data {
             changes: Vec::new(),
             pending: Vec::new(),
             routes: HashMap::new(),
+            members: Members::default(),
+            applying: Vec::new(),
+            moment: (0, 0),
+            next_turn: None,
+            outdated: true,
             apps: HashMap::new(),
             networks: HashMap::new(),
             cache: Vec::new(),
@@ -222,7 +237,15 @@ impl Data {
                     .enumerate()
                     .map(|(i, n)| (n.id, i))
                     .collect();
+                if catalog.groups != self.catalog.groups {
+                    // What was found out about a group was about other apps.
+                    let about = |r: &Request| matches!(r, Request::Analyze { filter, .. } if filter.group.is_some());
+                    let stale = self.cache.iter_mut().filter(|e| about(&e.request));
+                    stale.for_each(|e| e.fetched = None);
+                }
+                self.members = Members::of(&catalog);
                 self.catalog = catalog;
+                self.outdated = true;
                 self.loaded = true;
             }
             Event::Fetched(request, result) => {
@@ -321,8 +344,7 @@ impl Data {
 
     /// Whether a new rule for this target is on its way.
     pub fn is_changing(&self, target: Target) -> bool {
-        let about =
-            |r: &Request| matches!(r, Request::SetRule { target: own, .. } if *own == target);
+        let about = |r: &Request| matches!(r, Request::SetRule { key, .. } if key.target == target);
         self.pending.iter().any(about)
     }
 
@@ -365,11 +387,115 @@ impl Data {
         main.map(|a| a.id)
     }
 
-    pub fn rule(&self, target: Target) -> Rule {
+    pub fn group(&self, id: AppGroupId) -> Option<&AppGroup> {
+        self.catalog.groups.iter().find(|g| g.id == id)
+    }
+
+    pub fn group_name(&self, id: AppGroupId) -> &str {
+        self.group(id).map_or("Unknown group", |g| &g.name)
+    }
+
+    /// The groups an app is in.
+    pub fn groups_of(&self, app: AppId) -> &[AppGroupId] {
+        self.members.groups(app)
+    }
+
+    /// Works out which rules apply now. Everything that shows a current state
+    /// goes by this, so it comes before drawing.
+    pub fn tell_time(&mut self, now: &Zoned) {
+        let moment = schedule::moment(now);
+        if !self.outdated && moment == self.moment {
+            return;
+        }
+        self.outdated = false;
+        self.moment = moment;
+        self.applying = applying(&self.catalog.rules, moment);
+        let schedules: Vec<_> = self.schedules().collect();
+        let on = |(weekday, minute): Moment| {
+            let active = schedules.iter().map(move |s| s.is_active(weekday, minute));
+            active.collect::<Vec<_>>()
+        };
+        let before = on(moment);
+        let schedules = schedules.iter().copied();
+        self.next_turn = schedule::next(schedules, now, |at| on(at) != before);
+    }
+
+    fn schedules(&self) -> impl Iterator<Item = Schedule> {
+        let rules = self.catalog.rules.iter();
+        rules.filter_map(|(key, _)| key.schedule)
+    }
+
+    /// How long nothing changes by itself, if a schedule is going to.
+    pub fn quiet_for(&self, now: &Zoned) -> Option<Duration> {
+        let next = self.next_turn.as_ref()?;
+        let rest = next.timestamp().duration_since(now.timestamp());
+        // Never a moment early, which would only find that it is not yet time.
+        Some(Duration::try_from(rest).unwrap_or_default() + Duration::from_millis(20))
+    }
+
+    /// One rule as it was saved, whether or not it applies now.
+    pub fn saved(&self, key: RuleKey) -> Rule {
         let mut rules = self.catalog.rules.iter();
+        rules
+            .find(|(own, _)| *own == key)
+            .map_or(Rule::default(), |(_, r)| *r)
+    }
+
+    /// A target's rule for all the time.
+    pub fn rule(&self, target: Target) -> Rule {
+        self.saved(RuleKey {
+            target,
+            schedule: None,
+        })
+    }
+
+    /// What applies to a target right now, all of its rules considered.
+    pub fn current(&self, target: Target) -> Rule {
+        let mut rules = self.applying.iter();
         rules
             .find(|(own, _)| *own == target)
             .map_or(Rule::default(), |(_, r)| *r)
+    }
+
+    /// Every rule that applies right now.
+    pub fn applying(&self) -> &[(Target, Rule)] {
+        &self.applying
+    }
+
+    /// A target's rules for certain times.
+    pub fn scheduled(&self, target: Target) -> Vec<(Schedule, Rule)> {
+        let rules = self.catalog.rules.iter();
+        let own = rules.filter(|(key, _)| key.target == target);
+        let mut own: Vec<_> = own
+            .filter_map(|(k, r)| k.schedule.map(|s| (s, *r)))
+            .collect();
+        own.sort_by_key(|(schedule, _)| *schedule);
+        own
+    }
+
+    /// Those of them that apply right now.
+    pub fn taking_over(&self, target: Target) -> Vec<(Schedule, Rule)> {
+        let (weekday, minute) = self.moment;
+        let mut own = self.scheduled(target);
+        own.retain(|(schedule, _)| schedule.is_active(weekday, minute));
+        own
+    }
+
+    /// When schedules first make a target's rule one that is `wanted`.
+    pub fn next_time(
+        &self,
+        target: Target,
+        now: &Zoned,
+        wanted: impl Fn(Rule) -> bool,
+    ) -> Option<Zoned> {
+        let rules = self.catalog.rules.iter();
+        let own: Vec<_> = rules.filter(|(key, _)| key.target == target).collect();
+        let schedules = own.iter().filter_map(|(key, _)| key.schedule);
+        schedule::next(schedules, now, |(weekday, minute)| {
+            let rules = own.iter().map(|(key, rule)| (key, rule));
+            let rules = active_rules(rules, weekday, minute);
+            wanted(rules.get(&target).copied().unwrap_or_default())
+        })
     }
 
     pub fn allowances(&self) -> &[AllowanceState] {
@@ -382,7 +508,8 @@ impl Data {
 
     pub fn policy(&self) -> Policy<'_> {
         Policy {
-            rules: &self.catalog.rules,
+            rules: &self.applying,
+            members: &self.members,
             allowances: self.allowances(),
             vpn_only: self.catalog.vpn_only,
         }
@@ -392,12 +519,12 @@ impl Data {
         self.network(id).is_some_and(|n| n.kind == NetworkKind::Vpn)
     }
 
-    /// Something holds back the internet of the whole PC.
+    /// Something holds back the internet of the whole PC right now.
     pub fn blocks_everything(&self) -> bool {
         let spent = self
             .allowance(None)
             .is_some_and(|a| a.is_used_up() && a.allowance.once_used == OnceUsed::Block);
-        let blocked = self.rule(Target::EVERYTHING).access == Access::Blocked;
+        let blocked = self.current(Target::EVERYTHING).access == Access::Blocked;
         blocked || spent || self.catalog.vpn_only
     }
 
@@ -589,7 +716,7 @@ impl<W: Fn()> Worker<W> {
                 }
                 Ok(Command::Change(request)) => {
                     let (result, error) = answer(&mut *backend, &request);
-                    self.send(Event::Changed(request, result.map(|_| ())))?;
+                    self.send(Event::Changed(request, result))?;
                     match error {
                         Some(error) => Some(error),
                         None => self.poll(&mut *backend)?,

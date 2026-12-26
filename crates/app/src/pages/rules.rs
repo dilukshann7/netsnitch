@@ -1,16 +1,20 @@
 //! What holds for the whole PC, and every rule, allowance and block there is.
 
 use egui::{Align2, Color32, CursorIcon, Rect, ScrollArea, Sense, Ui, pos2, vec2};
-use netsnitch_protocol::{Access, Block, MAX_BLOCKS, NetworkKind, Request, Rule, Target};
+use netsnitch_protocol::{
+    Access, Block, MAX_APP_GROUPS, MAX_BLOCKS, NetworkKind, Request, Rule, RuleKey, Subject, Target,
+};
 
 use super::dialogs::network_badge;
 use super::editor::{self, Flow, Limits, Setting};
-use super::{allowances, heading};
+use super::{allowances, groups, heading};
 use crate::app::{Action, Cx, GAP};
+use crate::changes::{self, Change};
+use crate::data::Data;
 use crate::icons::{self, Icon};
 use crate::theme::{self, Face, Weight};
 use crate::widgets::{self, Look};
-use crate::{allowance, destinations, explain, format, time};
+use crate::{allowance, destinations, explain, format, notices, schedule, time};
 
 #[derive(Default)]
 pub struct State {
@@ -43,14 +47,22 @@ pub fn show(ui: &mut Ui, area: Rect, state: &mut State, cx: &mut Cx<'_>) {
     } else {
         subtitle
     };
-    let (content, controls) = heading(ui.painter(), area, "Rules", &subtitle, 170.0);
+    let (content, controls) = heading(ui.painter(), area, "Rules", &subtitle, 300.0);
     let width = widgets::button_width(ui, "Add rule", Some(Icon::Plus));
     let button = Rect::from_min_size(
         pos2(controls.right() - width, controls.top()),
         vec2(width, 36.0),
     );
     if widgets::button(ui, button, "Add rule", Some(Icon::Plus), Look::White, true).clicked() {
-        cx.actions.push(Action::AddRule(None, None));
+        cx.actions.push(Action::AddRule(Target::EVERYTHING));
+    }
+    let label = "New group";
+    let width = widgets::button_width(ui, label, Some(Icon::Group));
+    let min = pos2(button.left() - 8.0 - width, controls.top());
+    let button = Rect::from_min_size(min, vec2(width, 36.0));
+    let room = cx.data.catalog.groups.len() < MAX_APP_GROUPS;
+    if widgets::button(ui, button, label, Some(Icon::Group), Look::White, room).clicked() {
+        cx.actions.push(Action::AddGroup(None));
     }
     // Room around the cards for their shadows.
     let view = content.expand2(vec2(14.0, 0.0));
@@ -75,6 +87,10 @@ pub fn show(ui: &mut Ui, area: Rect, state: &mut State, cx: &mut Cx<'_>) {
                 all_rules(ui, flow, cx);
             });
             let at = pos2(origin.x, list.bottom() + GAP);
+            let groups = editor::card(ui, at, content.width(), 150.0, "groups", |ui, flow| {
+                groups::list(ui, flow, cx);
+            });
+            let at = pos2(origin.x, groups.bottom() + GAP);
             let blocks = editor::card(ui, at, content.width(), 150.0, "blocks", |ui, flow| {
                 blocked(ui, flow, cx);
             });
@@ -85,7 +101,7 @@ pub fn show(ui: &mut Ui, area: Rect, state: &mut State, cx: &mut Cx<'_>) {
 }
 
 /// A card's title, with a button at its right end.
-fn title(ui: &mut Ui, flow: &mut Flow, text: &str, add: Option<(&str, bool)>) -> bool {
+pub(super) fn title(ui: &mut Ui, flow: &mut Flow, text: &str, add: Option<(&str, bool)>) -> bool {
     let row = flow.take(32.0);
     let at = row.left_center();
     theme::text(ui.painter(), at, Align2::LEFT_CENTER, text, theme::TITLE);
@@ -102,11 +118,7 @@ fn whole_pc(ui: &mut Ui, flow: &mut Flow, state: &mut State, cx: &mut Cx<'_>) {
     flow.y += 6.0;
     let saved = cx.data.rule(Target::EVERYTHING);
     let blocked = saved.access == Access::Blocked;
-    let free = |(own, rule): &&(Target, Rule)| {
-        *own != Target::EVERYTHING && rule.access == Access::Allowed
-    };
-    let exceptions = cx.data.catalog.rules.iter().filter(free).count();
-    let still = match exceptions {
+    let still = match notices::exceptions(cx.data) {
         0 => String::new(),
         n => format!(
             " {} you always allow still gets through.",
@@ -132,8 +144,17 @@ fn whole_pc(ui: &mut Ui, flow: &mut Flow, state: &mut State, cx: &mut Cx<'_>) {
         alarming: true,
     };
     if editor::setting(ui, flow, &setting) {
-        cx.actions.push(block_everything(!blocked, saved));
+        let access = if blocked {
+            Access::Unset
+        } else {
+            Access::Blocked
+        };
+        let rule = Rule { access, ..saved };
+        cx.actions
+            .push(editor::change_rule(Target::EVERYTHING, rule));
     }
+    // What the switch says is not what holds while a schedule takes over.
+    editor::takeover(ui, flow, Target::EVERYTHING, cx);
 
     let vpns = cx.data.vpns();
     let on = cx.data.catalog.vpn_only;
@@ -154,7 +175,7 @@ fn whole_pc(ui: &mut Ui, flow: &mut Flow, state: &mut State, cx: &mut Cx<'_>) {
     };
     if editor::setting(ui, flow, &setting) {
         if on || !vpns.is_empty() {
-            cx.actions.push(Action::Change(Request::SetVpnOnly(!on)));
+            cx.actions.push(Action::change(Request::SetVpnOnly(!on)));
         } else {
             state.vpn_warning = !state.vpn_warning;
         }
@@ -169,7 +190,7 @@ fn whole_pc(ui: &mut Ui, flow: &mut Flow, state: &mut State, cx: &mut Cx<'_>) {
         let go = Rect::from_min_size(row.min, vec2(140.0, 32.0));
         if widgets::button(ui, go, "Turn on anyway", None, Look::Danger, true).clicked() {
             state.vpn_warning = false;
-            cx.actions.push(Action::Change(Request::SetVpnOnly(true)));
+            cx.actions.push(Action::change(Request::SetVpnOnly(true)));
         }
         let no = Rect::from_min_size(go.right_top() + vec2(8.0, 0.0), vec2(96.0, 32.0));
         if widgets::button(ui, no, "Leave it off", None, Look::Bare, true).clicked() {
@@ -181,14 +202,28 @@ fn whole_pc(ui: &mut Ui, flow: &mut Flow, state: &mut State, cx: &mut Cx<'_>) {
     let text =
         "Shared by everything on this PC. Limits for single apps and networks apply as well.";
     flow.words(ui, text, theme::SMALL, 50.0);
+    flow.y += 8.0;
+    editor::scheduled(ui, flow, Target::EVERYTHING, cx);
 }
 
-/// Blocks or unblocks everything and keeps the limits as they are.
-pub fn block_everything(on: bool, saved: Rule) -> Action {
-    let access = if on { Access::Blocked } else { Access::Unset };
-    Action::Change(Request::SetRule {
-        target: Target::EVERYTHING,
-        rule: Rule { access, ..saved },
+/// Ends every block on everything that is in effect: the one for all the time
+/// and any scheduled one. Limits stay as they are.
+pub fn unblock_everything(data: &Data) -> Action {
+    let target = Target::EVERYTHING;
+    let mut rules: Vec<_> = data
+        .taking_over(target)
+        .into_iter()
+        .map(|(times, rule)| (Some(times), rule))
+        .collect();
+    rules.insert(0, (None, data.rule(target)));
+    rules.retain(|(_, rule)| rule.access == Access::Blocked);
+    let requests = rules.into_iter().map(|(schedule, rule)| {
+        let access = Access::Unset;
+        changes::set_rule(RuleKey { target, schedule }, Rule { access, ..rule })
+    });
+    Action::Change(Change {
+        requests: requests.collect(),
+        rules: Vec::new(),
     })
 }
 
@@ -220,7 +255,7 @@ fn divider(ui: &Ui, flow: &mut Flow) {
 
 fn all_rules(ui: &mut Ui, flow: &mut Flow, cx: &mut Cx<'_>) {
     title(ui, flow, "All rules", None);
-    let text = "Where several rules fit, the most precise one decides whether traffic is blocked. Limits all apply together.";
+    let text = "The most precise rule decides whether traffic is blocked: one for an app, then for a group, a network and the whole PC. Limits all apply together.";
     flow.words(ui, text, theme::SMALL, 0.0);
     flow.y += 8.0;
     let mut rules = cx.data.catalog.rules.clone();
@@ -230,136 +265,193 @@ fn all_rules(ui: &mut Ui, flow: &mut Flow, cx: &mut Cx<'_>) {
         widgets::nothing(ui.painter(), place, Icon::Rules, "No rules yet", text);
         return;
     }
-    rules.sort_by_cached_key(|(target, _)| {
-        let name = |t: Option<u32>| t.map(|id| cx.data.app_name(id).to_lowercase());
-        let network = target
-            .network
-            .map(|n| cx.data.network_name(n).to_lowercase());
-        (target.app.is_some(), name(target.app), network)
+    // Rules for one target stay together, the one for all the time first.
+    rules.sort_by_cached_key(|(key, _)| {
+        let (kind, name) = match key.target.subject {
+            Subject::Everything => (0, String::new()),
+            Subject::Group(id) => (1, cx.data.group_name(id).to_lowercase()),
+            Subject::App(id) => (2, cx.data.app_name(id).to_lowercase()),
+        };
+        let network = key.target.network;
+        let network = network.map(|n| cx.data.network_name(n).to_lowercase());
+        (kind, name, network, key.schedule)
     });
-    for (target, rule) in rules {
+    for (key, rule) in rules {
         divider_line(ui, flow);
-        rule_row(ui, flow, target, rule, cx);
+        let row = flow.take(ROW);
+        if ui.is_rect_visible(row) {
+            rule_row(ui, row, key, rule, cx);
+        }
     }
 }
 
-fn divider_line(ui: &Ui, flow: &Flow) {
+pub(super) fn divider_line(ui: &Ui, flow: &Flow) {
     let line = egui::Stroke::new(1.0, Color32::from_rgba_unmultiplied(20, 60, 75, 16));
     ui.painter().hline(flow.left..=flow.right(), flow.y, line);
 }
 
-/// One line for a rule: what it is about, its limits, access, and what can be
-/// done with it.
-fn rule_row(ui: &mut Ui, flow: &mut Flow, target: Target, rule: Rule, cx: &mut Cx<'_>) {
-    let row = flow.take(ROW);
+/// One or two lines of text, centered on the row together.
+fn stacked(ui: &Ui, left: egui::Pos2, room: f32, first: (&str, Face), second: (&str, Face)) {
+    let painter = ui.painter();
+    if second.0.is_empty() {
+        theme::fit(painter, left, Align2::LEFT_CENTER, first.0, first.1, room);
+        return;
+    }
+    let (above, below) = (left - vec2(0.0, 1.0), left + vec2(0.0, 2.0));
+    theme::fit(painter, above, Align2::LEFT_BOTTOM, first.0, first.1, room);
+    theme::fit(painter, below, Align2::LEFT_TOP, second.0, second.1, room);
+}
+
+/// Whether a rule holds right now, and until or from when.
+fn standing(key: RuleKey, rule: Rule, cx: &Cx<'_>) -> (String, Color32) {
+    let Some(times) = key.schedule else {
+        let current = cx.data.current(key.target);
+        let part = |own: bool, same: bool| (own && !same, own && same);
+        let parts = [
+            part(
+                rule.down_limit.is_some(),
+                rule.down_limit == current.down_limit,
+            ),
+            part(rule.up_limit.is_some(), rule.up_limit == current.up_limit),
+            part(rule.access != Access::Unset, rule.access == current.access),
+        ];
+        let replaced = parts.iter().any(|(replaced, _)| *replaced);
+        let kept = parts.iter().any(|(_, kept)| *kept);
+        if !replaced {
+            return (String::new(), theme::SOFT);
+        }
+        // Until what this rule says is what holds again.
+        let end = cx.data.next_time(key.target, &cx.now, |now| {
+            (rule.down_limit.is_none() || now.down_limit == rule.down_limit)
+                && (rule.up_limit.is_none() || now.up_limit == rule.up_limit)
+                && (rule.access == Access::Unset || now.access == rule.access)
+        });
+        let what = if kept { "Partly on hold" } else { "On hold" };
+        let text = match end {
+            Some(end) => format!("{what} until {}", schedule::point(&end, &cx.now)),
+            None => format!("{what}, replaced"),
+        };
+        return (text, theme::WARN);
+    };
+    let (active, text) = explain::times(times, &cx.now);
+    if !active {
+        return (text, theme::SOFT);
+    }
+    let usual = !cx.data.rule(key.target).is_empty();
+    let text = if usual {
+        format!("{text}, takes over")
+    } else {
+        text
+    };
+    (text, theme::GOOD)
+}
+
+/// One line for a rule: what it is about, when it applies, its limits, access,
+/// and what can be done with it.
+fn rule_row(ui: &mut Ui, row: Rect, key: RuleKey, rule: Rule, cx: &mut Cx<'_>) {
+    let target = key.target;
     let middle = row.center().y;
-    let name = explain::target(cx.data, target);
+    let name = explain::key(cx.data, &key, &cx.calendar());
     let at = |share: f32| row.left() + row.width() * share;
     let tight = row.width() < 1100.0;
 
     let icon = Rect::from_center_size(pos2(row.left() + 14.0, middle), vec2(26.0, 26.0));
-    let app = match target.app {
-        Some(id) => {
+    let (subject, about) = match target.subject {
+        Subject::App(id) => {
             let known = cx.data.app(id).map(|a| (a.path.clone(), a.name.clone()));
             let (path, name) = known.unwrap_or_else(|| (String::new(), "Unknown app".into()));
             cx.icons.paint(ui.painter(), icon, &path, &name);
-            name
+            (name, String::new())
         }
-        None => {
-            let kind = if target.network.is_some() {
-                Icon::Apps
-            } else {
-                Icon::Pc
-            };
-            tile(ui, icon, kind);
-            if target.network.is_some() {
-                "Any app".into()
-            } else {
-                "The whole PC".into()
-            }
+        Subject::Group(id) => {
+            tile(ui, icon, Icon::Group);
+            let count = cx.data.group(id).map_or(0, |g| g.members.len());
+            let about = format!("Group, {}", explain::apps(count));
+            (cx.data.group_name(id).to_owned(), about)
+        }
+        Subject::Everything if target.network.is_some() => {
+            tile(ui, icon, Icon::Apps);
+            ("Any app".into(), String::new())
+        }
+        Subject::Everything => {
+            tile(ui, icon, Icon::Pc);
+            ("The whole PC".into(), String::new())
         }
     };
     let x = icon.right() + 11.0;
-    let room = at(0.27) - x - 10.0;
-    theme::fit(
-        ui.painter(),
-        pos2(x, middle),
-        Align2::LEFT_CENTER,
-        &app,
-        theme::STRONG,
-        room,
-    );
+    let left = pos2(x, middle);
+    let second = (about.as_str(), theme::SMALL);
+    let first = (subject.as_str(), theme::STRONG);
+    stacked(ui, left, at(0.235) - x - 10.0, first, second);
 
-    let room = at(0.47) - at(0.27) - 10.0;
-    let kind = network_badge(cx, target.network);
-    let small = Rect::from_center_size(pos2(at(0.27) + 8.0, middle), vec2(16.0, 16.0));
     let away = target.network.is_some_and(|n| cx.data.active(n).is_none());
+    let small = Rect::from_center_size(pos2(at(0.235) + 8.0, middle), vec2(16.0, 16.0));
     let ink = if away { theme::FAINT } else { theme::SOFT };
-    icons::paint(ui.painter(), small, kind, ink);
+    icons::paint(ui.painter(), small, network_badge(cx, target.network), ink);
     let network = match target.network {
         Some(network) => cx.data.network_name(network),
         None => "Any network",
     };
     let x = small.right() + 9.0;
-    if away {
-        let top = pos2(x, middle - 1.0);
-        theme::fit(
-            ui.painter(),
-            top,
-            Align2::LEFT_BOTTOM,
-            network,
-            theme::BODY,
-            room - 25.0,
-        );
-        let below = pos2(x, middle + 2.0);
-        let text = "Not connected";
-        theme::fit(
-            ui.painter(),
-            below,
-            Align2::LEFT_TOP,
-            text,
-            theme::SMALL,
-            room - 25.0,
-        );
-    } else {
-        let place = pos2(x, middle);
-        theme::fit(
-            ui.painter(),
-            place,
-            Align2::LEFT_CENTER,
-            network,
-            theme::BODY,
-            room - 25.0,
-        );
-    }
+    let state = if away { "Not connected" } else { "" };
+    let second = (state, theme::SMALL);
+    let room = at(0.385) - x - 10.0;
+    stacked(ui, pos2(x, middle), room, (network, theme::BODY), second);
 
-    let limits = allowance::limits(rule.down_limit, rule.up_limit);
-    let (words, face) = if limits.is_empty() {
-        ("No limit".to_owned(), theme::SMALL)
-    } else {
-        (limits, theme::FIGURE)
+    let times = match key.schedule {
+        Some(times) => schedule::short(times, cx.first_weekday),
+        None => "All the time".into(),
     };
-    let place = pos2(at(0.47), middle);
-    let room = at(0.70) - at(0.47) - 10.0;
-    theme::fit(ui.painter(), place, Align2::LEFT_CENTER, &words, face, room);
+    let (state, color) = standing(key, rule, cx);
+    let effects = explain::effects(rule, target == Target::EVERYTHING);
+    let said = format!("Rule for {name}: {effects}. {state}");
+    widgets::announce(ui, row, egui::Role::Row, said.trim_end_matches(". "));
+    let second = (state.as_str(), theme::SMALL.color(color));
+    let place = pos2(at(0.385), middle);
+    let room = at(0.60) - at(0.385) - 10.0;
+    stacked(ui, place, room, (&times, theme::BODY), second);
+
+    let down = allowance::limits(rule.down_limit, None);
+    let up = allowance::limits(None, rule.up_limit);
+    let place = pos2(at(0.60), middle);
+    let room = at(0.71) - at(0.60) - 6.0;
+    match (down.is_empty(), up.is_empty()) {
+        (true, true) => stacked(
+            ui,
+            place,
+            room,
+            ("No limit", theme::SMALL),
+            ("", theme::SMALL),
+        ),
+        (true, false) => stacked(ui, place, room, (&up, theme::FIGURE), ("", theme::SMALL)),
+        _ => stacked(
+            ui,
+            place,
+            room,
+            (&down, theme::FIGURE),
+            (&up, theme::FIGURE),
+        ),
+    }
 
     let remove = Rect::from_center_size(pos2(row.right() - 15.0, middle), vec2(30.0, 30.0));
     let label = format!("Remove rule for {name}");
     if widgets::icon_button(ui, remove, Icon::Trash, &label, Look::Bare).clicked() {
-        let rule = Rule::default();
-        cx.actions
-            .push(Action::Change(Request::SetRule { target, rule }));
+        let none = changes::set_rule(key, Rule::default());
+        cx.actions.push(Action::change(none));
     }
     let edit = remove.translate(vec2(-34.0, 0.0));
     let label = format!("Edit rule for {name}");
     if widgets::icon_button(ui, edit, Icon::Edit, &label, Look::Bare).clicked() {
-        cx.actions.push(Action::EditRule(target));
+        cx.actions.push(Action::EditRule(key));
     }
 
-    let can = target
-        .app
-        .and_then(|a| cx.data.app(a))
-        .is_none_or(|a| a.can_block);
+    let app = match target.subject {
+        Subject::App(app) => cx.data.app(app),
+        _ => None,
+    };
+    if app.is_some_and(|a| !a.can_block) {
+        return;
+    }
     let width = if tight { 128.0 } else { 146.0 };
     let menu = Rect::from_min_size(
         pos2(edit.left() - 14.0 - width, middle - 16.0),
@@ -368,19 +460,19 @@ fn rule_row(ui: &mut Ui, flow: &mut Flow, target: Target, rule: Rule, cx: &mut C
     let mut options = vec![(Access::Unset, "Not blocked"), (Access::Blocked, "Blocked")];
     if target != Target::EVERYTHING {
         options.push((Access::Allowed, "Always allow"));
+    } else if key.schedule.is_some() {
+        options.push((Access::Allowed, "Allowed"));
     }
-    if can {
-        let mut access = rule.access;
-        let label = format!("Internet access of {name}");
-        if widgets::dropdown(ui, menu, &label, &mut access, &options) {
-            let rule = Rule { access, ..rule };
-            cx.actions
-                .push(Action::Change(Request::SetRule { target, rule }));
-        }
+    let mut access = rule.access;
+    let label = format!("Internet access of {name}");
+    if widgets::dropdown(ui, menu, &label, &mut access, &options) {
+        let rule = Rule { access, ..rule };
+        cx.actions
+            .push(Action::change(changes::set_rule(key, rule)));
     }
 }
 
-fn tile(ui: &Ui, rect: Rect, icon: Icon) {
+pub(super) fn tile(ui: &Ui, rect: Rect, icon: Icon) {
     let fill = Color32::from_rgb(0xdf, 0xea, 0xee);
     ui.painter().rect_filled(rect, 7, fill);
     icons::paint(ui.painter(), rect.shrink(5.0), icon, theme::TEAL);
@@ -461,7 +553,7 @@ fn block_row(ui: &mut Ui, flow: &mut Flow, block: &Block, cx: &mut Cx<'_>) {
     if widgets::icon_button(ui, remove, Icon::Trash, &label, Look::Bare).clicked() {
         let destination = block.destination;
         cx.actions
-            .push(Action::Change(Request::RemoveBlock { destination }));
+            .push(Action::change(Request::RemoveBlock { destination }));
     }
 }
 
@@ -518,7 +610,7 @@ pub fn block_button(
         .on_hover_cursor(CursorIcon::PointingHand)
         .on_hover_text(hint);
     if response.clicked() {
-        cx.actions.push(Action::Change(if blocked {
+        cx.actions.push(Action::change(if blocked {
             Request::RemoveBlock { destination }
         } else {
             let label = host.unwrap_or_default().to_owned();

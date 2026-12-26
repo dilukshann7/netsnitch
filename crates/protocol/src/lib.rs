@@ -6,6 +6,7 @@
 
 mod attribution;
 mod client;
+mod rules;
 
 use std::io::{self, Read, Write};
 use std::net::{IpAddr, SocketAddr};
@@ -14,12 +15,13 @@ use serde::{Deserialize, Serialize, de::DeserializeOwned};
 
 pub use attribution::{Carriage, attribute};
 pub use client::{Client, PIPE_ACCESS};
+pub use rules::active_rules;
 
 pub const PIPE_NAME: &str = r"\\.\pipe\netsnitch";
 pub const SERVICE_NAME: &str = "NetSnitch";
 pub const SERVICE_EXE: &str = "netsnitch-service.exe";
 /// Bumped whenever a message changes shape. Mismatched peers refuse to talk.
-pub const PROTOCOL_VERSION: u32 = 3;
+pub const PROTOCOL_VERSION: u32 = 4;
 /// Larger frames are treated as a protocol error, never allocated.
 pub const MAX_FRAME: usize = 16 * 1024 * 1024;
 /// Finest resolution kept forever. Fifteen minutes divides every real UTC
@@ -36,12 +38,18 @@ pub const MINUTE_RETENTION_SECS: i64 = 48 * 3600;
 /// Lowest accepted speed limit. Below this TCP connections stall and drop.
 pub const MIN_LIMIT: u64 = 2 * 1024;
 
+/// Most app groups there can be, and most characters in the name of one.
+pub const MAX_APP_GROUPS: usize = 100;
+pub const MAX_NAME: usize = 60;
+/// Most rules there can be.
+pub const MAX_RULES: usize = 1000;
 /// Most blocked destinations there can be.
 pub const MAX_BLOCKS: usize = 500;
 
 /// Row ids in the service's database. Stable across restarts.
 pub type AppId = u32;
 pub type NetworkId = u32;
+pub type AppGroupId = u32;
 /// Seconds since the Unix epoch, UTC.
 pub type UnixTime = i64;
 
@@ -209,40 +217,94 @@ pub struct ProxyInfo {
     pub system_proxy: bool,
 }
 
-/// What a rule covers. With neither part set it is everything on this PC.
+/// Apps that rules and filters can treat as one. An app can be in several.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AppGroup {
+    pub id: AppGroupId,
+    /// Unique, whatever the case of its letters.
+    pub name: String,
+    pub members: Vec<AppId>,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum Subject {
+    #[default]
+    Everything,
+    Group(AppGroupId),
+    App(AppId),
+}
+
+/// What a rule covers. The default is everything on this PC.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub struct Target {
-    pub app: Option<AppId>,
+    pub subject: Subject,
+    /// `None` is any network.
     pub network: Option<NetworkId>,
 }
 
 impl Target {
     pub const EVERYTHING: Self = Self {
-        app: None,
+        subject: Subject::Everything,
         network: None,
     };
 
-    /// How closely this describes some traffic. Of all rules that cover it,
-    /// the one with the highest number decides on its [`Access`].
-    pub fn precision(self) -> u8 {
-        match (self.app, self.network) {
-            (Some(_), Some(_)) => 3,
-            (Some(_), None) => 2,
-            (None, Some(_)) => 1,
-            (None, None) => 0,
+    pub fn app(app: AppId) -> Self {
+        Self {
+            subject: Subject::App(app),
+            network: None,
         }
     }
 
-    /// Whether this covers traffic of `app` over `network`.
-    pub fn covers(self, app: AppId, network: Option<NetworkId>) -> bool {
-        self.app.is_none_or(|own| own == app) && self.network.is_none_or(|own| Some(own) == network)
+    /// How closely this describes some traffic. Of all rules that cover it,
+    /// the one with the highest number decides on its [`Access`]. Between
+    /// equals, which takes an app in two groups, a block wins.
+    pub fn precision(self) -> u8 {
+        let subject = match self.subject {
+            Subject::Everything => 0,
+            Subject::Group(_) => 2,
+            Subject::App(_) => 4,
+        };
+        subject + u8::from(self.network.is_some())
     }
+
+    /// Whether this covers traffic over `network` of an app that is in
+    /// `groups`.
+    pub fn covers(self, app: AppId, groups: &[AppGroupId], network: Option<NetworkId>) -> bool {
+        let subject = match self.subject {
+            Subject::Everything => true,
+            Subject::Group(group) => groups.contains(&group),
+            Subject::App(own) => own == app,
+        };
+        subject && self.network.is_none_or(|own| Some(own) == network)
+    }
+}
+
+/// When a rule applies: from `from` to `to` on the chosen days, local time.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
+pub struct Schedule {
+    /// One bit per day the window begins on. Bit 0 is Monday.
+    pub days: u8,
+    /// Minutes after midnight, below 1440.
+    pub from: u16,
+    /// If this is not after `from`, the window ends on the next day. The same
+    /// value for both makes it 24 hours long.
+    pub to: u16,
+}
+
+/// Rules are told apart by this, so one target can have a rule for all the
+/// time and others for certain hours.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub struct RuleKey {
+    pub target: Target,
+    /// `None` is all the time.
+    pub schedule: Option<Schedule>,
 }
 
 /// May traffic pass? The most precise rule that says so decides: with
 /// everything blocked, an allowed app still works.
 ///
-/// A rule for an app is about all of its traffic. One for a network or for
+/// A rule for an app or a group is about all of its traffic. For a group it
+/// leaves out members that cannot be blocked. One for a network or for
 /// everything is about internet traffic only, so that the local network and
 /// programs talking to each other on this PC keep working.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -251,11 +313,14 @@ pub enum Access {
     #[default]
     Unset,
     Blocked,
-    /// An exception to a less precise block. Means nothing for everything.
+    /// An exception to a less precise block, or on a schedule, to a block of
+    /// the same target for all the time. Without one there is nothing for
+    /// everything to be an exception to, so that is refused.
     Allowed,
 }
 
 /// What to do with the traffic of a [`Target`]. All-default means no rule.
+/// [`active_rules`] works out which apply at a given time.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Rule {
     /// Bytes per second of internet traffic, shared by all that the target
@@ -438,6 +503,8 @@ pub enum Reach {
 pub struct Filter {
     pub reach: Reach,
     pub app: Option<AppId>,
+    /// Any member of this group.
+    pub group: Option<AppGroupId>,
     pub network: Option<NetworkId>,
     /// As found in [`Key::Site`].
     pub site: Option<String>,
@@ -565,7 +632,10 @@ pub struct Catalog {
     pub networks: Vec<NetworkInfo>,
     pub active: Vec<ActiveNetwork>,
     pub proxies: Vec<ProxyInfo>,
-    pub rules: Vec<(Target, Rule)>,
+    /// All of them, whether or not they apply right now.
+    pub rules: Vec<(RuleKey, Rule)>,
+    /// By name.
+    pub groups: Vec<AppGroup>,
     pub blocks: Vec<Block>,
     /// Internet traffic may only leave through a VPN adapter or a known VPN
     /// client or proxy. Counts as a block on everything, with that exception.
@@ -626,11 +696,23 @@ pub enum Request {
         /// How many of them, from the largest, come with a series.
         series: u32,
     },
-    /// Replaces the target's rule. An empty rule removes it.
+    /// Puts `rule` in place of the one with the same key. An empty rule removes
+    /// it. `replaces` is removed in the same step, to move a rule to another
+    /// target or schedule.
     SetRule {
-        target: Target,
+        key: RuleKey,
         rule: Rule,
+        replaces: Option<RuleKey>,
     },
+    /// Changes the group, or adds one if `id` is `None`. Answered with
+    /// [`Response::Group`].
+    SaveGroup {
+        id: Option<AppGroupId>,
+        name: String,
+        members: Vec<AppId>,
+    },
+    /// Removes the group along with its rules.
+    RemoveGroup(AppGroupId),
     /// Adds a block, or updates the label of the one that is there.
     AddBlock {
         destination: Destination,
@@ -665,6 +747,8 @@ pub enum Response {
     Series(Vec<Scoped>),
     Remotes(Vec<RemoteUsage>),
     Analysis(Analysis),
+    /// The id of the group that was saved.
+    Group(AppGroupId),
     Done,
     Error(String),
 }
@@ -717,22 +801,6 @@ mod tests {
             read_frame::<Request>(&mut buffer.as_slice()).unwrap(),
             request
         );
-    }
-
-    #[test]
-    fn precise_targets_win() {
-        let target = |app, network| Target { app, network };
-        let covering = [
-            target(None, None),
-            target(None, Some(2)),
-            target(Some(1), None),
-            target(Some(1), Some(2)),
-        ];
-        assert!(covering.is_sorted_by_key(|t| t.precision()));
-        assert!(covering.iter().all(|t| t.covers(1, Some(2))));
-        assert!(!target(None, Some(2)).covers(1, None));
-        assert!(!target(Some(1), Some(2)).covers(1, Some(3)));
-        assert!(!target(Some(1), None).covers(4, Some(2)));
     }
 
     #[test]

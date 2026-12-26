@@ -12,11 +12,11 @@ use crate::alerts::Mark;
 use crate::app::{Action, Page};
 use crate::data::Data;
 use crate::icons::{self, Icon};
-use crate::pages::rules::block_everything;
+use crate::pages::rules::unblock_everything;
 use crate::theme::{self, Face, Weight};
 use crate::timeframe::Calendar;
 use crate::widgets::{self, Look};
-use crate::{allowance, explain, format, gpu};
+use crate::{allowance, explain, format, gpu, schedule};
 
 pub struct Notice {
     /// Cuts something off right now.
@@ -51,28 +51,12 @@ pub fn collect(data: &Data, cal: &Calendar, hidden: &HashSet<Mark>) -> Vec<Notic
         hide: None,
     };
     let mut out = Vec::new();
-    let everything = data.rule(Target::EVERYTHING);
-    // An exception for a network that is away lets nothing through.
-    let allowed = data.catalog.rules.iter().filter(|(target, rule)| {
-        let here = target.network.is_none_or(|n| data.active(n).is_some());
-        rule.access == Access::Allowed && here
-    });
-    let exceptions = match allowed.count() {
+    let exceptions = match exceptions(data) {
         0 => None,
         n => Some(format::count(n, "exception", "exceptions")),
     };
-    if everything.access == Access::Blocked {
-        let detail = match &exceptions {
-            None => "Only the local network works.".into(),
-            Some(n) => format!("Only the local network and {n} still work."),
-        };
-        out.push(Notice {
-            alarming: true,
-            title: "All internet is blocked".into(),
-            detail,
-            action: Some(("Unblock", block_everything(false, everything))),
-            hide: None,
-        });
+    if data.current(Target::EVERYTHING).access == Access::Blocked {
+        out.push(blocked(data, cal, exceptions.as_deref()));
     }
     if data.catalog.vpn_only && data.vpns().is_empty() {
         out.push(Notice {
@@ -84,7 +68,7 @@ pub fn collect(data: &Data, cal: &Calendar, hidden: &HashSet<Mark>) -> Vec<Notic
             },
             action: Some((
                 "Allow without VPN",
-                Action::Change(Request::SetVpnOnly(false)),
+                Action::change(Request::SetVpnOnly(false)),
             )),
             hide: None,
         });
@@ -120,10 +104,65 @@ pub fn collect(data: &Data, cal: &Calendar, hidden: &HashSet<Mark>) -> Vec<Notic
     out
 }
 
+/// How many rules let something through that a broader one blocks. One for a
+/// network that is away lets nothing through.
+pub fn exceptions(data: &Data) -> usize {
+    let allowed = data.applying().iter().filter(|(target, rule)| {
+        let here = target.network.is_none_or(|n| data.active(n).is_some());
+        *target != Target::EVERYTHING && rule.access == Access::Allowed && here
+    });
+    allowed.count()
+}
+
+/// All internet is blocked, until when, and what it takes to end that.
+fn blocked(data: &Data, cal: &Calendar, exceptions: Option<&str>) -> Notice {
+    let everything = Target::EVERYTHING;
+    let end = data.next_time(everything, &cal.now, |rule| rule.access != Access::Blocked);
+    let title = match end {
+        Some(end) => {
+            let end = schedule::point(&end, &cal.now);
+            format!("All internet is blocked until {end}")
+        }
+        None => "All internet is blocked".into(),
+    };
+    let usual = data.rule(everything).access == Access::Blocked;
+    let mut timed = data.taking_over(everything);
+    timed.retain(|(_, rule)| rule.access == Access::Blocked);
+    let still = match exceptions {
+        None => "Only the local network works.".into(),
+        Some(n) => format!("Only the local network and {n} still work."),
+    };
+    let detail = match &timed[..] {
+        [] => still,
+        [(times, rule)] => {
+            let times = schedule::short(*times, cal.first_weekday);
+            let times = schedule::lower(&times);
+            let also = if usual { "also " } else { "" };
+            if rule.has_limit() {
+                format!("Unblocking {also}ends the block for {times} for good, not its limits.")
+            } else {
+                format!("Unblocking {also}deletes the rule for {times}.")
+            }
+        }
+        several => {
+            let also = if usual { "also " } else { "" };
+            let count = several.len();
+            format!("Unblocking {also}ends the blocks of {count} scheduled rules for good.")
+        }
+    };
+    Notice {
+        alarming: true,
+        title,
+        detail,
+        action: Some(("Unblock", unblock_everything(data))),
+        hide: None,
+    }
+}
+
 fn used_up(data: &Data, state: &AllowanceState, cal: &Calendar) -> Option<Notice> {
     let holder = explain::holder(data, state.network);
     let again = allowance::starts_over(state.period_end, cal);
-    let only_warn = Action::Change(Request::SetAllowance {
+    let only_warn = Action::change(Request::SetAllowance {
         network: state.network,
         allowance: Some(Allowance {
             once_used: OnceUsed::Warn,
@@ -239,6 +278,8 @@ fn paint(ui: &mut Ui, bar: Rect, notice: Notice, more: usize) -> Option<Clicked>
         theme::INK
     };
     let detail = format!("   {}", format::sentence(&notice.detail));
+    let said = format!("{}. {}", notice.title, detail.trim());
+    widgets::announce(ui, bar, egui::Role::Alert, &said);
     let runs = [
         (notice.title.as_str(), title),
         (detail.as_str(), theme::SMALL.color(body)),

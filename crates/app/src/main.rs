@@ -7,6 +7,7 @@
 mod alerts;
 mod allowance;
 mod app;
+mod changes;
 mod charts;
 mod data;
 mod demo;
@@ -20,6 +21,7 @@ mod notices;
 mod pages;
 mod policy;
 mod ports;
+mod schedule;
 mod shot;
 #[cfg(test)]
 mod tests;

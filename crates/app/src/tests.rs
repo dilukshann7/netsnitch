@@ -8,9 +8,13 @@ use std::time::{Duration, Instant};
 
 use egui::accesskit;
 use egui::{Event, Modifiers, PointerButton, Pos2, Rect, vec2};
-use netsnitch_protocol::{Access, AppId, NetworkId, Request, Response, Rule, Target};
+use jiff::civil::Weekday;
+use netsnitch_protocol::{
+    Access, AppId, NetworkId, Request, Response, Rule, RuleKey, Subject, Target,
+};
 
 use crate::app::{App, Page};
+use crate::changes;
 use crate::data::{Backend, Connect, Data, Link};
 use crate::demo::{Demo, Empty};
 use crate::time::Clock;
@@ -18,6 +22,9 @@ use crate::time::Clock;
 const STEAM: AppId = 5;
 const WINDOWS_UPDATE: AppId = 9;
 const PRINTER: AppId = 13;
+
+mod groups;
+mod times;
 
 type Saved = Arc<Mutex<Vec<Request>>>;
 
@@ -29,12 +36,28 @@ fn is_change(request: &Request) -> bool {
             | Request::RemoveBlock { .. }
             | Request::SetVpnOnly(_)
             | Request::SetAllowance { .. }
+            | Request::SaveGroup { .. }
+            | Request::RemoveGroup(_)
     )
 }
 
 fn set_rule(app: Option<AppId>, network: Option<NetworkId>, rule: Rule) -> Request {
-    let target = Target { app, network };
-    Request::SetRule { target, rule }
+    changes::set_rule(always(target(app, network)), rule)
+}
+
+fn target(app: Option<AppId>, network: Option<NetworkId>) -> Target {
+    Target {
+        subject: app.map_or(Subject::Everything, Subject::App),
+        network,
+    }
+}
+
+/// The rule for all the time.
+fn always(target: Target) -> RuleKey {
+    RuleKey {
+        target,
+        schedule: None,
+    }
 }
 
 /// Demo data that remembers the changes it was told to make.
@@ -72,10 +95,16 @@ fn clock() -> Clock {
 
 impl Robot {
     fn new(connect: Connect) -> Self {
+        Self::at(connect, clock())
+    }
+
+    fn at(connect: Connect, clock: Clock) -> Self {
         let ctx = egui::Context::default();
         ctx.enable_accesskit();
         let data = Data::spawn(connect, || {});
-        let app = App::new(&ctx, data, clock(), true);
+        let mut app = App::new(&ctx, data, clock, true);
+        // Not whatever this PC is set to.
+        app.first_weekday = Weekday::Monday;
         Self {
             ctx,
             app,
@@ -91,16 +120,20 @@ impl Robot {
     }
 
     fn with(demo: Demo, refuse: bool) -> (Self, Saved) {
+        Self::with_clock(demo, clock(), refuse)
+    }
+
+    fn with_clock(demo: Demo, clock: Clock, refuse: bool) -> (Self, Saved) {
         let saved = Saved::default();
         let record = saved.clone();
-        let robot = Self::new(Arc::new(move || {
+        let connect = move || {
             Ok(Box::new(Recorder {
                 demo: demo.clone(),
                 saved: record.clone(),
                 refuse,
             }) as Box<dyn Backend>)
-        }));
-        (robot, saved)
+        };
+        (Self::at(Arc::new(connect), clock), saved)
     }
 
     fn frame(&mut self, events: Vec<Event>) {
@@ -289,10 +322,10 @@ fn blocking_applies_at_once_and_keeps_limits() {
     robot.settle();
     robot.click("Block network access");
     robot.until("the block", |_| !saved.lock().unwrap().is_empty());
-    let Request::SetRule { target, rule } = saved.lock().unwrap()[0].clone() else {
+    let Request::SetRule { key, rule, .. } = saved.lock().unwrap()[0].clone() else {
         panic!("something else was changed");
     };
-    assert_eq!(target.app, Some(STEAM));
+    assert_eq!(key, always(Target::app(STEAM)));
     assert!(rule.access == Access::Blocked && rule.has_limit());
 
     robot.app.apps.open(PRINTER);
@@ -1105,27 +1138,27 @@ mod rules {
     const HOME: NetworkId = 1;
     const OFFICE: NetworkId = 3;
 
-    fn blocked() -> Rule {
+    pub(super) fn blocked() -> Rule {
         Rule {
             access: Access::Blocked,
             ..Rule::default()
         }
     }
 
-    fn open(page: Page, demo: Demo) -> (Robot, Saved) {
+    pub(super) fn open(page: Page, demo: Demo) -> (Robot, Saved) {
         let (mut robot, saved) = Robot::with(demo, false);
         robot.app.page = page;
         robot.settle();
         (robot, saved)
     }
 
-    fn demo() -> Demo {
+    pub(super) fn demo() -> Demo {
         Demo::new(clock())
     }
 
     impl Robot {
         /// Types into a field, replacing what is there.
-        fn fill(&mut self, field: &str, text: &str) {
+        pub(super) fn fill(&mut self, field: &str, text: &str) {
             let id = self.center(field);
             self.click_at(id);
             let select = Event::Key {
@@ -1153,7 +1186,7 @@ mod rules {
             }
         }
 
-        fn wait_for(&mut self, saved: &Saved, count: usize) -> Request {
+        pub(super) fn wait_for(&mut self, saved: &Saved, count: usize) -> Request {
             self.until("the change", |_| saved.lock().unwrap().len() >= count);
             self.settle();
             saved.lock().unwrap()[count - 1].clone()
@@ -1188,6 +1221,7 @@ mod rules {
     #[test]
     fn a_change_can_be_undone_from_its_message() {
         let (mut robot, saved) = open(Page::Rules, demo());
+        robot.scroll_to("Remove rule for Steam");
         robot.click("Remove rule for Steam");
         let removed = set_rule(Some(STEAM), None, Rule::default());
         assert_eq!(robot.wait_for(&saved, 1), removed);
@@ -1208,15 +1242,15 @@ mod rules {
     #[test]
     fn an_app_gets_an_exception_when_something_broader_blocks_it() {
         let mut demo = demo();
-        demo.rules.push((Target::EVERYTHING, blocked()));
+        demo.rules.push((always(Target::EVERYTHING), blocked()));
         let (mut robot, saved) = open(Page::Apps, demo);
         robot.app.apps.open(STEAM);
         robot.settle();
         robot.click("Allow anyway");
-        let Request::SetRule { target, rule } = robot.wait_for(&saved, 1) else {
+        let Request::SetRule { key, rule, .. } = robot.wait_for(&saved, 1) else {
             panic!("something else was changed");
         };
-        assert_eq!((target.app, target.network), (Some(STEAM), None));
+        assert_eq!(key, always(Target::app(STEAM)));
         assert_eq!(rule.access, Access::Allowed);
         assert!(rule.has_limit(), "its limits stay");
         robot.click("Allow anyway");
@@ -1306,12 +1340,13 @@ mod rules {
     #[test]
     fn access_is_changed_in_the_list() {
         let (mut robot, saved) = open(Page::Rules, demo());
+        robot.scroll_to("Internet access of Steam");
         robot.click("Internet access of Steam");
         robot.click("Blocked");
-        let Request::SetRule { target, rule } = robot.wait_for(&saved, 1) else {
+        let Request::SetRule { key, rule, .. } = robot.wait_for(&saved, 1) else {
             panic!("something else was changed");
         };
-        assert_eq!(target.app, Some(STEAM));
+        assert_eq!(key, always(Target::app(STEAM)));
         assert!(rule.access == Access::Blocked && rule.has_limit());
     }
 
@@ -1465,7 +1500,7 @@ mod rules {
     impl Robot {
         /// Turns the wheel over the right half of the page until a control is
         /// drawn well inside it.
-        fn scroll_to(&mut self, name: &str) {
+        pub(super) fn scroll_to(&mut self, name: &str) {
             let over = egui::pos2(900.0, 600.0);
             for _ in 0..40 {
                 if self.find(name).is_some() && self.center(name).y < 740.0 {
@@ -1522,7 +1557,7 @@ mod rules {
 
     impl Robot {
         /// Clicks a control of the dialog, not one of the same name behind it.
-        fn click_in_dialog(&mut self, name: &str) {
+        pub(super) fn click_in_dialog(&mut self, name: &str) {
             let dialog = 392.0..888.0;
             let named = self.nodes.iter().filter(|(_, n)| n.label() == Some(name));
             let mut bounds = named.filter_map(|(_, n)| n.bounds());
@@ -1533,7 +1568,7 @@ mod rules {
         }
 
         /// Clicks the lowest of several controls with the same name.
-        fn click_last(&mut self, name: &str) {
+        pub(super) fn click_last(&mut self, name: &str) {
             let named = self.nodes.iter().filter(|(_, n)| n.label() == Some(name));
             let bounds = named.filter_map(|(_, n)| n.bounds());
             let lowest = bounds.max_by(|a, b| a.y0.total_cmp(&b.y0)).unwrap();
@@ -1603,12 +1638,10 @@ mod rules {
     #[test]
     fn rules_for_networks_that_are_gone_can_be_removed() {
         let mut demo = demo();
-        let target = Target {
-            app: Some(STEAM),
-            network: Some(77),
-        };
-        demo.rules.push((target, blocked()));
+        let target = target(Some(STEAM), Some(77));
+        demo.rules.push((always(target), blocked()));
         let (mut robot, saved) = open(Page::Rules, demo);
+        robot.scroll_to("Remove rule for Steam on Unknown network");
         robot.click("Remove rule for Steam on Unknown network");
         let expected = set_rule(Some(STEAM), Some(77), Rule::default());
         assert_eq!(robot.wait_for(&saved, 1), expected);

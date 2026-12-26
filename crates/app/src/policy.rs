@@ -1,12 +1,63 @@
 //! Which rule decides over some traffic. The service enforces this; the UI
 //! needs the same answer to say why an app is blocked or slow.
 
-use netsnitch_protocol::{Access, AllowanceState, AppId, NetworkId, OnceUsed, Rule, Scope, Target};
+use std::collections::{HashMap, HashSet};
+
+use netsnitch_protocol::{
+    Access, AllowanceState, AppGroupId, AppId, Catalog, NetworkId, OnceUsed, Rule, RuleKey, Scope,
+    Subject, Target, active_rules,
+};
+
+use crate::schedule::Moment;
+
+/// The rules that apply at a moment, always in the same order.
+pub fn applying(rules: &[(RuleKey, Rule)], (weekday, minute): Moment) -> Vec<(Target, Rule)> {
+    let rules = active_rules(rules.iter().map(|(key, rule)| (key, rule)), weekday, minute);
+    let mut rules: Vec<_> = rules.into_iter().collect();
+    rules.sort_by_key(|(target, _)| {
+        let id = match target.subject {
+            Subject::Everything => 0,
+            Subject::Group(id) | Subject::App(id) => id,
+        };
+        (target.precision(), id, target.network)
+    });
+    rules
+}
+
+/// What rules need to know about apps.
+#[derive(Clone, Debug, Default)]
+pub struct Members {
+    groups: HashMap<AppId, Vec<AppGroupId>>,
+    /// Apps that access cannot be set for.
+    fixed: HashSet<AppId>,
+}
+
+impl Members {
+    pub fn of(catalog: &Catalog) -> Self {
+        let mut groups: HashMap<_, Vec<_>> = HashMap::new();
+        for group in &catalog.groups {
+            for app in &group.members {
+                groups.entry(*app).or_default().push(group.id);
+            }
+        }
+        let fixed = catalog.apps.iter().filter(|a| !a.can_block);
+        Self {
+            groups,
+            fixed: fixed.map(|a| a.id).collect(),
+        }
+    }
+
+    pub fn groups(&self, app: AppId) -> &[AppGroupId] {
+        self.groups.get(&app).map_or(&[], |g| g)
+    }
+}
 
 /// Everything that can hold traffic back.
 #[derive(Clone, Copy, Debug)]
 pub struct Policy<'a> {
+    /// Those that apply now, see [`applying`].
     pub rules: &'a [(Target, Rule)],
+    pub members: &'a Members,
     pub allowances: &'a [AllowanceState],
     pub vpn_only: bool,
 }
@@ -29,6 +80,17 @@ pub enum Cause {
     /// A used-up data allowance, of a network or of the whole PC.
     Allowance(Option<NetworkId>),
     VpnOnly,
+}
+
+impl Cause {
+    /// See [`Target::precision`].
+    pub fn precision(self) -> u8 {
+        match self {
+            Self::Rule(target) => target.precision(),
+            Self::Allowance(network) => u8::from(network.is_some()),
+            Self::VpnOnly => 0,
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -82,18 +144,24 @@ impl Policy<'_> {
         }
     }
 
-    /// `broad` is whether rules that name no app count.
+    /// `broad` is whether rules that name neither an app nor a group count.
     fn decide(&self, way: Way, broad: bool) -> Verdict {
         let internet = matches!(way.scope, Scope::Internet | Scope::Vpn | Scope::Proxied);
+        let groups = self.members.groups(way.app);
         let covers = |target: Target| {
-            target.covers(way.app, way.network) && (target.app.is_some() || (internet && broad))
+            let named = target.subject != Subject::Everything;
+            target.covers(way.app, groups, way.network) && (named || (internet && broad))
         };
+        let fixed = self.members.fixed.contains(&way.app);
         // Precision, whether it blocks, and what it is.
         let mut says: Vec<(u8, bool, Cause)> = Vec::new();
         let mut limits = Vec::new();
         for (target, rule) in self.rules.iter().filter(|(t, _)| covers(*t)) {
             let cause = Cause::Rule(*target);
+            // A group's rule leaves out members that cannot be blocked.
+            let left_out = fixed && matches!(target.subject, Subject::Group(_));
             match rule.access {
+                _ if left_out => {}
                 Access::Blocked => says.push((target.precision(), true, cause)),
                 Access::Allowed if *target != Target::EVERYTHING => {
                     says.push((target.precision(), false, cause));
@@ -110,7 +178,7 @@ impl Policy<'_> {
         }
         for state in self.allowances.iter().filter(|a| a.is_used_up()) {
             let target = Target {
-                app: None,
+                subject: Subject::Everything,
                 network: state.network,
             };
             if !covers(target) {
@@ -168,8 +236,32 @@ mod tests {
     const VPN: NetworkId = 2;
     const PROXY: AppId = 9;
 
+    /// In group 1, or in 1 and 2. Nothing else is in a group.
+    const GAME: AppId = 5;
+    const BOTH: AppId = 6;
+    /// Also in group 1, but cannot be blocked.
+    const SERVICE: AppId = 7;
+
     fn target(app: Option<AppId>, network: Option<NetworkId>) -> Target {
-        Target { app, network }
+        Target {
+            subject: app.map_or(Subject::Everything, Subject::App),
+            network,
+        }
+    }
+
+    fn group(group: AppGroupId, network: Option<NetworkId>) -> Target {
+        Target {
+            subject: Subject::Group(group),
+            network,
+        }
+    }
+
+    fn members() -> &'static Members {
+        static MEMBERS: std::sync::LazyLock<Members> = std::sync::LazyLock::new(|| Members {
+            groups: [(GAME, vec![1]), (BOTH, vec![1, 2]), (SERVICE, vec![1])].into(),
+            fixed: [SERVICE].into(),
+        });
+        &MEMBERS
     }
 
     fn access(access: Access) -> Rule {
@@ -207,6 +299,7 @@ mod tests {
     fn policy(rules: &[(Target, Rule)]) -> Policy<'_> {
         Policy {
             rules,
+            members: members(),
             allowances: &[],
             vpn_only: false,
         }
@@ -397,5 +490,77 @@ mod tests {
             ..direct(1)
         };
         assert_eq!(policy(&rules).judge(nowhere), Verdict::default());
+    }
+    #[test]
+    fn groups_come_between_apps_and_networks() {
+        let any = |rules: &[(Target, Rule)], app| policy(rules).judge(direct(app)).blocked;
+        let blocked = access(Access::Blocked);
+        let allowed = access(Access::Allowed);
+        let games = group(1, None);
+        let rules = [(games, blocked)];
+        assert_eq!(any(&rules, GAME), Some(Cause::Rule(games)));
+        assert_eq!(any(&rules, 1), None, "not a member");
+        assert_eq!(any(&rules, SERVICE), None, "left out");
+        let one_out = [(games, blocked), (target(Some(GAME), None), allowed)];
+        assert_eq!(any(&one_out, GAME), None);
+        assert_eq!(any(&one_out, BOTH), Some(Cause::Rule(games)));
+        let only_games = [
+            (Target::EVERYTHING, blocked),
+            (target(None, Some(HOME)), blocked),
+            (games, allowed),
+        ];
+        assert_eq!(any(&only_games, GAME), None);
+        assert!(any(&only_games, 1).is_some());
+        assert!(any(&only_games, SERVICE).is_some(), "no exception either");
+        let at_home = [(games, allowed), (group(1, Some(HOME)), blocked)];
+        assert!(any(&at_home, GAME).is_some());
+    }
+
+    #[test]
+    fn of_two_groups_the_one_that_blocks_wins() {
+        for (first, second) in [
+            (Access::Blocked, Access::Allowed),
+            (Access::Allowed, Access::Blocked),
+        ] {
+            let rules = [
+                (group(1, None), access(first)),
+                (group(2, None), access(second)),
+            ];
+            assert!(policy(&rules).judge(direct(BOTH)).blocked.is_some());
+        }
+        let rules = [(group(1, None), down(1000)), (group(2, None), down(500))];
+        let verdict = policy(&rules).judge(direct(BOTH));
+        assert_eq!(verdict.limits.len(), 2, "both limits hold");
+        let least = verdict.tightest(|l| l.down);
+        assert_eq!(least, Some((500, Cause::Rule(group(2, None)))));
+        // A group's rule is about all traffic, on the way to a proxy as well.
+        let rules = [(group(1, None), access(Access::Blocked))];
+        assert!(policy(&rules).judge(proxied(GAME)).blocked.is_some());
+        let shared = [(group(1, None), down(1000))];
+        let service = policy(&shared).judge(direct(SERVICE));
+        assert_eq!(service.limits.len(), 1, "limits work for every member");
+    }
+
+    #[test]
+    fn what_applies_is_always_in_the_same_order() {
+        let key = |target| RuleKey {
+            target,
+            schedule: None,
+        };
+        let targets = [
+            target(Some(2), Some(1)),
+            target(Some(1), None),
+            target(Some(2), None),
+            group(2, None),
+            Target::EVERYTHING,
+            group(1, None),
+            target(None, Some(HOME)),
+        ];
+        let rules = targets.map(|t| (key(t), down(5000)));
+        let first = applying(&rules, (0, 0));
+        assert!(first.is_sorted_by_key(|(t, _)| t.precision()));
+        for _ in 0..20 {
+            assert_eq!(applying(&rules, (0, 0)), first);
+        }
     }
 }

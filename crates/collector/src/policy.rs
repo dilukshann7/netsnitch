@@ -58,16 +58,21 @@ pub struct Program<'a> {
     pub carrier: bool,
 }
 
-// Highest first. A rule for an app covers all of its traffic and so sits above
-// the exceptions for the local network; the broad rules sit below them.
+// Highest first. Rules for apps and groups cover all of their traffic and so
+// sit above the exceptions for the local network; the broad ones sit below.
+// An app can be in two groups that disagree. Then the block wins.
 const DESTINATION: u8 = 15;
 const APP_ON_NETWORK: u8 = 14;
 const APP: u8 = 13;
-const THIS_PC: u8 = 12;
-const LOCAL_NETWORK: u8 = 11;
-const NETWORK: u8 = 10;
-const THROUGH_VPN: u8 = 9;
-const EVERYTHING: u8 = 8;
+const GROUP_BLOCKED_ON_NETWORK: u8 = 12;
+const GROUP_ALLOWED_ON_NETWORK: u8 = 11;
+const GROUP_BLOCKED: u8 = 10;
+const GROUP_ALLOWED: u8 = 9;
+const THIS_PC: u8 = 8;
+const LOCAL_NETWORK: u8 = 7;
+const NETWORK: u8 = 6;
+const THROUGH_VPN: u8 = 5;
+const EVERYTHING: u8 = 4;
 
 /// What counts as the local network, and with it broadcast and multicast.
 /// The same ranges as [`crate::net::is_private`].
@@ -88,6 +93,7 @@ const LOCAL_RANGES: [(IpAddr, u8); 10] = [
 /// nothing is blocked.
 pub fn gates(
     rules: &HashMap<Target, Rule>,
+    groups: &[AppGroup],
     vpn_only: bool,
     blocks: &[Destination],
     programs: &[Program],
@@ -108,34 +114,54 @@ pub fn gates(
             Access::Allowed => true,
             Access::Blocked => false,
         };
-        let app = match target.app {
-            Some(id) => match programs.iter().find(|program| program.id == id) {
-                Some(program) => Some(program.path.to_owned()),
-                None => continue,
+        let here = target.network.is_some();
+        let weight = match target.subject {
+            Subject::App(_) if here => APP_ON_NETWORK,
+            Subject::App(_) => APP,
+            Subject::Group(_) => match (here, open) {
+                (true, false) => GROUP_BLOCKED_ON_NETWORK,
+                (true, true) => GROUP_ALLOWED_ON_NETWORK,
+                (false, false) => GROUP_BLOCKED,
+                (false, true) => GROUP_ALLOWED,
             },
-            None => None,
-        };
-        let weight = match (target.app, target.network) {
-            (Some(_), Some(_)) => APP_ON_NETWORK,
-            (Some(_), None) => APP,
-            (None, Some(_)) => NETWORK,
+            Subject::Everything if here => NETWORK,
             // Opening everything is what happens without a rule.
-            (None, None) if open => continue,
-            (None, None) => EVERYTHING,
+            Subject::Everything if open => continue,
+            Subject::Everything => EVERYTHING,
         };
-        let gate = Gate {
-            app,
-            ..Gate::new(weight, open)
+        let path = |id: &AppId| {
+            let program = programs.iter().find(|program| program.id == *id)?;
+            Some(Some(program.path.to_owned()))
         };
-        let Some(network) = target.network else {
-            gates.push(gate);
-            continue;
+        // `None` is any program.
+        let apps: Vec<Option<String>> = match target.subject {
+            Subject::Everything => vec![None],
+            Subject::App(id) => path(&id).into_iter().collect(),
+            Subject::Group(id) => {
+                let group = groups.iter().find(|group| group.id == id);
+                let members = group.map(|group| group.members.as_slice());
+                members
+                    .unwrap_or_default()
+                    .iter()
+                    .filter_map(path)
+                    .collect()
+            }
         };
-        for interface in interfaces.iter().filter(|i| i.network == Some(network)) {
-            gates.push(Gate {
-                adapter: Some(interface.luid),
-                ..gate.clone()
-            });
+        for app in apps {
+            let gate = Gate {
+                app,
+                ..Gate::new(weight, open)
+            };
+            let Some(network) = target.network else {
+                gates.push(gate);
+                continue;
+            };
+            for interface in interfaces.iter().filter(|i| i.network == Some(network)) {
+                gates.push(Gate {
+                    adapter: Some(interface.luid),
+                    ..gate.clone()
+                });
+            }
         }
     }
 
@@ -193,7 +219,7 @@ pub fn effective(
     let mut rules = rules.clone();
     for state in allowances.iter().filter(|state| state.is_used_up()) {
         let target = Target {
-            app: None,
+            subject: Subject::Everything,
             network: state.network,
         };
         match state.allowance.once_used {
@@ -358,7 +384,27 @@ mod tests {
 
     fn target(app: impl Into<Option<AppId>>, network: impl Into<Option<NetworkId>>) -> Target {
         Target {
-            app: app.into(),
+            subject: app.into().map_or(Subject::Everything, Subject::App),
+            network: network.into(),
+        }
+    }
+
+    const GAMES: AppGroupId = 1;
+    const WORK: AppGroupId = 2;
+
+    fn groups() -> Vec<AppGroup> {
+        let group = |id, members| AppGroup {
+            id,
+            name: String::new(),
+            members,
+        };
+        // Steam is in both.
+        vec![group(GAMES, vec![STEAM]), group(WORK, vec![CHROME, STEAM])]
+    }
+
+    fn group(id: AppGroupId, network: impl Into<Option<NetworkId>>) -> Target {
+        Target {
+            subject: Subject::Group(id),
             network: network.into(),
         }
     }
@@ -390,38 +436,44 @@ mod tests {
     #[test]
     fn the_most_precise_access_wins_in_every_combination() {
         const CHOICES: [Access; 3] = [Access::Unset, Access::Blocked, Access::Allowed];
+        let targets = [
+            target(None, WIFI),
+            target(STEAM, None),
+            target(STEAM, WIFI),
+            group(GAMES, None),
+            group(GAMES, WIFI),
+            group(WORK, None),
+            group(WORK, WIFI),
+        ];
+        let groups = groups();
         for everything in [Access::Unset, Access::Blocked] {
-            for network in CHOICES {
-                for app in CHOICES {
-                    for both in CHOICES {
-                        let rules: HashMap<_, _> = [
-                            (Target::EVERYTHING, rule(everything)),
-                            (target(None, WIFI), rule(network)),
-                            (target(CHROME, None), rule(app)),
-                            (target(CHROME, WIFI), rule(both)),
-                        ]
-                        .into();
-                        let expected = |app: AppId, network: NetworkId| {
-                            rules
-                                .iter()
-                                .filter(|(target, rule)| {
-                                    target.covers(app, Some(network))
-                                        && rule.access != Access::Unset
-                                })
-                                .max_by_key(|(target, _)| target.precision())
-                                .is_none_or(|(_, rule)| rule.access == Access::Allowed)
-                        };
-                        let gates = gates(&rules, false, &[], &PROGRAMS, &INTERFACES);
-                        for app in [CHROME, STEAM] {
-                            for (network, luid) in [(WIFI, 500), (VPN, 600)] {
-                                let got = web(&gates, app, luid);
-                                assert_eq!(
-                                    got,
-                                    expected(app, network),
-                                    "{app} {network} {rules:?}"
-                                );
-                            }
-                        }
+            for choice in 0..3usize.pow(targets.len() as u32) {
+                let mut rules: HashMap<_, _> = [(Target::EVERYTHING, rule(everything))].into();
+                for (place, target) in targets.iter().enumerate() {
+                    let access = CHOICES[choice / 3usize.pow(place as u32) % 3];
+                    rules.insert(*target, rule(access));
+                }
+                let expected = |app: AppId, network: NetworkId| {
+                    let of: Vec<AppGroupId> = groups
+                        .iter()
+                        .filter(|group| group.members.contains(&app))
+                        .map(|group| group.id)
+                        .collect();
+                    rules
+                        .iter()
+                        .filter(|(target, rule)| {
+                            target.covers(app, &of, Some(network)) && rule.access != Access::Unset
+                        })
+                        .max_by_key(|(target, rule)| {
+                            (target.precision(), rule.access == Access::Blocked)
+                        })
+                        .is_none_or(|(_, rule)| rule.access == Access::Allowed)
+                };
+                let gates = gates(&rules, &groups, false, &[], &PROGRAMS, &INTERFACES);
+                for app in [CHROME, STEAM, V2RAY] {
+                    for (network, luid) in [(WIFI, 500), (VPN, 600)] {
+                        let got = web(&gates, app, luid);
+                        assert_eq!(got, expected(app, network), "{app} {network} {rules:?}");
                     }
                 }
             }
@@ -429,9 +481,23 @@ mod tests {
     }
 
     #[test]
+    fn members_that_cannot_be_blocked_are_left_out() {
+        let mut groups = groups();
+        groups[0].members.push(999);
+        let rules = [(group(GAMES, None), rule(Access::Blocked))].into();
+        let gates = gates(&rules, &groups, false, &[], &PROGRAMS, &INTERFACES);
+        assert!(!web(&gates, STEAM, 500) && web(&gates, CHROME, 500));
+        let apps: Vec<_> = gates
+            .iter()
+            .filter_map(|gate| gate.app.as_deref())
+            .collect();
+        assert_eq!(apps, [r"C:\steam.exe"]);
+    }
+
+    #[test]
     fn broad_blocks_leave_the_local_network_alone() {
         let rules = [(Target::EVERYTHING, rule(Access::Blocked))].into();
-        let gates = gates(&rules, false, &[], &PROGRAMS, &INTERFACES);
+        let gates = gates(&rules, &groups(), false, &[], &PROGRAMS, &INTERFACES);
         assert!(!web(&gates, CHROME, 500));
         assert!(!passes(&gates, CHROME, 500, "2606:4700::1", 443));
         for local in [
@@ -448,7 +514,7 @@ mod tests {
     #[test]
     fn an_app_block_covers_everything_it_does() {
         let rules = [(target(CHROME, None), rule(Access::Blocked))].into();
-        let gates = gates(&rules, false, &[], &PROGRAMS, &INTERFACES);
+        let gates = gates(&rules, &groups(), false, &[], &PROGRAMS, &INTERFACES);
         assert!(!passes(&gates, CHROME, 500, "192.168.1.1", 80));
         assert!(!passes(&gates, CHROME, 500, "127.0.0.1", 10808));
         assert!(web(&gates, STEAM, 500));
@@ -457,7 +523,7 @@ mod tests {
     #[test]
     fn vpn_only_lets_the_vpn_out_and_nothing_else() {
         let none = HashMap::new();
-        let gates = gates(&none, true, &[], &PROGRAMS, &INTERFACES);
+        let gates = gates(&none, &groups(), true, &[], &PROGRAMS, &INTERFACES);
         assert!(!web(&gates, CHROME, 500), "straight out");
         assert!(web(&gates, CHROME, 600), "through the VPN");
         assert!(
@@ -467,7 +533,7 @@ mod tests {
         assert!(web(&gates, V2RAY, 500), "the proxy itself");
         // Blocking everything is stronger.
         let rules = [(Target::EVERYTHING, rule(Access::Blocked))].into();
-        let gates = super::gates(&rules, true, &[], &PROGRAMS, &INTERFACES);
+        let gates = super::gates(&rules, &groups(), true, &[], &PROGRAMS, &INTERFACES);
         assert!(!web(&gates, V2RAY, 500) && !web(&gates, CHROME, 600));
     }
 
@@ -486,7 +552,14 @@ mod tests {
             protocol: None,
             port: Some(25),
         };
-        let gates = gates(&rules, false, &[range, port], &PROGRAMS, &INTERFACES);
+        let gates = gates(
+            &rules,
+            &groups(),
+            false,
+            &[range, port],
+            &PROGRAMS,
+            &INTERFACES,
+        );
         assert!(!web(&gates, CHROME, 500));
         assert!(!passes(&gates, STEAM, 500, "1.1.1.1", 25));
         assert!(passes(&gates, STEAM, 500, "1.1.1.1", 443));
@@ -505,7 +578,7 @@ mod tests {
             ),
         ]
         .into();
-        assert!(gates(&rules, false, &[], &PROGRAMS, &INTERFACES).is_empty());
+        assert!(gates(&rules, &groups(), false, &[], &PROGRAMS, &INTERFACES).is_empty());
     }
 
     #[test]
