@@ -12,4 +12,6 @@ Remove-Item "$dist\netsnitch-old*.exe" -ErrorAction SilentlyContinue
 Copy-Item target\release\netsnitch.exe, target\release\netsnitch-service.exe $dist
 Copy-Item vendor\windivert\WinDivert.dll, vendor\windivert\WinDivert64.sys $dist
 Copy-Item vendor\windivert\LICENSE "$dist\WinDivert-LICENSE.txt"
+Copy-Item crates\app\assets\fonts\OFL.txt "$dist\InterTight-LICENSE.txt"
+Copy-Item LICENSE "$dist\LICENSE.txt"
 Get-ChildItem $dist | Select-Object Name, Length

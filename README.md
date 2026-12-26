@@ -100,3 +100,12 @@ the total is still right.
   app hands the data over.
 - Traffic from inside WSL 2 and Hyper-V machines does not belong to a Windows
   app and is not counted.
+
+## License
+
+NetSnitch is under the [MIT License](LICENSE). Two bundled parts have their own:
+
+- [WinDivert](https://github.com/basil00/WinDivert) 2.2.2, in `vendor/windivert`:
+  LGPL version 3 or GPL version 2, see [its license](vendor/windivert/LICENSE).
+- [Inter Tight](https://github.com/rsms/inter-tight), in `crates/app/assets/fonts`:
+  SIL Open Font License, see [its license](crates/app/assets/fonts/OFL.txt).
